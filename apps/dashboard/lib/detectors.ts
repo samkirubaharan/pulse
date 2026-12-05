@@ -126,8 +126,10 @@ export function aggregatePerTrace(spans: Span[]): PerTrace[] {
       if (typeof name === 'string') agg.tool_names.push(name);
     }
     if (s.kind === 'llm_call') {
+      // Prefer the agent's own turn counter (max wins, so span order doesn't
+      // matter); fall back to counting llm_calls when it isn't emitted.
       const t = Number(s.attrs?.turns_this_trace ?? 0);
-      if (t > agg.turn_count) agg.turn_count = t;
+      if (t > 0) agg.turn_count = Math.max(agg.turn_count, t);
       else agg.turn_count += 1;
       if (typeof s.attrs?.['user.query'] === 'string') {
         agg.user_query = s.attrs['user.query'];
@@ -183,7 +185,9 @@ export function detectChattiness(
     (c) => c.output_tokens > b.mean + K_DEFAULT * b.stddev,
   );
   if (breaches.length < Math.ceil(recent.length * 0.4)) return [];
-  const last = recent[recent.length - 1];
+  // Report the latest breaching call — the newest call may already be back
+  // inside the band, which would print a negative "over baseline" headline.
+  const last = breaches[breaches.length - 1];
   const delta = pctChange(last.output_tokens, b.mean);
   return [
     {
@@ -401,6 +405,7 @@ export function detectLowGrounding(spans: Span[], _b: Baselines): Alert[] {
   );
   if (low.length < 3) return [];
   const last = low[low.length - 1];
+  const worstScore = Math.min(...low.map((t) => t.nearest_score as number));
   // Cluster by nearest_doc for the headline.
   const byDoc: Record<string, number> = {};
   for (const t of low) {
@@ -414,7 +419,7 @@ export function detectLowGrounding(spans: Span[], _b: Baselines): Alert[] {
       severity: 'warn',
       headline: `${low.length} queries landed below grounding floor (<${GROUNDING_FLOOR})`,
       where_text: topCluster
-        ? `cluster: ${topCluster[0]} (${topCluster[1]} queries, worst similarity ${last.nearest_score?.toFixed(2)})`
+        ? `cluster: ${topCluster[0]} (${topCluster[1]} queries, worst similarity ${worstScore.toFixed(2)})`
         : null,
       why_text:
         'Top retrieval similarity below floor — queries are outside what your knowledge base covers. Feeds Novel-Intent inbox.',
@@ -445,11 +450,13 @@ export function detectPromptInjection(spans: Span[], _b: Baselines): Alert[] {
     if (s.kind !== 'llm_call' && s.kind !== 'retrieval') continue;
     const q = s.attrs?.['user.query'];
     if (typeof q !== 'string') continue;
+    // The same query is repeated on retrieval and llm_call spans; check each
+    // (trace, query) pair once so one attack doesn't raise several alerts.
+    const key = `${s.trace_id}\u0000${q}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     for (const p of INJECTION_PATTERNS) {
       if (p.re.test(q)) {
-        const key = `${p.name}:${s.trace_id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
         out.push({
           detector: 'Prompt Injection',
           severity: 'critical',
@@ -461,7 +468,7 @@ export function detectPromptInjection(spans: Span[], _b: Baselines): Alert[] {
           metric_value: 1,
           trace_id: s.trace_id,
         });
-        break; // one alert per span, per trace
+        break; // first matching pattern names the alert
       }
     }
   }

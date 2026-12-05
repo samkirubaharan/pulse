@@ -136,6 +136,18 @@ Status progresses `draft → ready → passing | failing | archived`. Export to 
 
 ---
 
+## Tests
+
+The detectors and the flow classifier are pure functions, so they're tested directly, with no dependencies to install (Node 22.18+):
+
+```
+pnpm test
+```
+
+CI runs the same suite on every push to `main` and every pull request.
+
+---
+
 ## Architecture
 
 ```
