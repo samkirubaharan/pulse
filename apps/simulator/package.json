@@ -7,7 +7,8 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "start": "tsx src/runner.ts",
-    "build": "tsc"
+    "build": "tsc",
+    "evals": "tsx src/eval.ts"
   },
   "dependencies": {
     "@pulse/agent": "workspace:*",

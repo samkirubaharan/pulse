@@ -13,6 +13,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # No install step: the detector suite uses Node's built-in test runner
-      # and type stripping (Node 22.18+), so it needs no dependencies.
+      # No install step: the detector and eval-runner suites use Node's
+      # built-in test runner and type stripping (Node 22.18+), so they need no
+      # dependencies. The eval runner is exercised end to end on the sample
+      # cases in replay mode, so CI makes no model calls and needs no secrets.
       - run: node --test tests/*.test.ts

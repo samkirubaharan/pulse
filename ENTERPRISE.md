@@ -95,14 +95,14 @@ This doc is the candid gap list between today's Pulse and an enterprise-grade AI
 | Observations → eval promotion | ✅ | 🟡 | 🟡 | 🔵 One-click from Alert, Novel-Intent, or Advisor |
 | Case status workflow (draft → ready → passing/failing) | ✅ | ✅ | ✅ | |
 | JSONL / JSON export | ✅ | ✅ | ✅ | Pipe into any external harness |
-| Built-in eval runner | ⬜ | ✅ | ✅ | Execute cases against the agent, record pass/fail |
-| LLM-as-judge integration | 🟡 | ✅ | ✅ | Sonnet 4.6 judges spans today; needs a case-vs-case flow |
+| Built-in eval runner | ✅ | ✅ | ✅ | `pnpm evals`: runs Verify cases against the agent, writes passing/failing back |
+| LLM-as-judge integration | ✅ | ✅ | ✅ | Sonnet 4.6 judges spans, and judges answers against each case's expectation in the runner |
 | Human review queue | ⬜ | ✅ | ✅ | QA annotations, inter-rater agreement |
 | Dataset versioning + snapshots | ⬜ | ✅ | ✅ | Pin an eval set to a release tag |
 | Regression report (this release vs last) | ⬜ | ✅ | 🟡 | |
 | Golden set + promotion workflow | ⬜ | ✅ | ✅ | Validated cases → canary / blocking in CI |
 | A/B prompt comparison on cases | ⬜ | ✅ | 🟡 | |
-| Programmatic rubric evaluators | ⬜ | ✅ | ✅ | Code-based assertions: contains, regex, cosine sim |
+| Programmatic rubric evaluators | 🟡 | ✅ | ✅ | contains / not contains / any of / regex in the runner; cosine sim still to do |
 
 ## 7. Multi-tenant & governance
 
@@ -146,7 +146,7 @@ If someone were to ship this to a Fortune 500 account tomorrow, this is the prio
 2. **Slack / PagerDuty webhooks + rule-editor UI** — makes Alerts actionable without a redeploy.
 3. **Python SDK + OTel compatibility** — unlocks ~80% of production LLM stacks.
 4. **Comparison view (A/B two prompts or models)** — the single most-requested observability feature from release engineers.
-5. **Eval runner that executes Verify cases against the agent** — closes the loop end-to-end rather than exporting to an external harness.
+5. **Eval runner that executes Verify cases against the agent** — closes the loop end-to-end rather than exporting to an external harness. ✅ `pnpm evals`
 6. **PII redaction at the SDK + at rest** — prerequisite for anything in regulated industries.
 7. **Dataset versioning + regression report** — pin an eval set to a git tag, compare passes/fails across releases.
 8. **Horizontal ingestion + back-pressure (Kafka / SQS)** — the reason the single-process demo starts to wobble past ~1k req/s.

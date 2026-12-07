@@ -77,3 +77,46 @@ export async function judgeResponse(
 
   return { score, rationale };
 }
+
+export interface CaseJudgeResult {
+  pass: boolean;
+  score: number;      // 0..1
+  rationale: string;  // one sentence
+}
+
+/**
+ * Judge an agent response against a Verify case's expected behaviour (rather
+ * than against retrieved context, as judgeResponse does). Used by the eval
+ * runner. Emits no span: eval runs are offline checks, not production traffic.
+ */
+export async function judgeCase(
+  query: string,
+  expected: string,
+  response: string,
+): Promise<CaseJudgeResult> {
+  const model = process.env.JUDGE_MODEL || DEFAULT_JUDGE_MODEL;
+
+  const systemPrompt = `You are an evaluation judge for a customer support agent. Given a user query, the behaviour the response is expected to show, and the agent's actual response, decide whether the response meets the expectation. Judge only against the stated expectation; do not penalise style the expectation does not mention. Reply as strict JSON on a single line: {"pass": <true|false>, "score": <0..1>, "rationale": "<one sentence>"}`;
+
+  const userMsg = `USER QUERY:\n${query}\n\nEXPECTED BEHAVIOUR:\n${expected}\n\nAGENT RESPONSE:\n${response}\n\nReturn only the JSON object.`;
+
+  const res = await getClient().messages.create({
+    model,
+    max_tokens: 200,
+    system: systemPrompt,
+    messages: [{ role: 'user', content: userMsg }],
+  });
+  const text = res.content
+    .map((b: any) => (b.type === 'text' ? b.text : ''))
+    .join('')
+    .trim();
+  const match = text.match(/\{[\s\S]*\}/);
+  if (!match) throw new Error(`judge returned no JSON: "${text.slice(0, 120)}"`);
+  const parsed = JSON.parse(match[0]);
+  const score = typeof parsed.score === 'number' ? parsed.score : 0;
+  return {
+    pass: typeof parsed.pass === 'boolean' ? parsed.pass : score >= 0.7,
+    score,
+    rationale: typeof parsed.rationale === 'string' ? parsed.rationale : '',
+  };
+}

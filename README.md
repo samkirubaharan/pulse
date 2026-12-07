@@ -126,6 +126,18 @@ Every production observation becomes a candidate test case.
 
 Status progresses `draft → ready → passing | failing | archived`. Export to JSONL/JSON and pipe into any external eval harness. Each case tags its origin so a reviewer can trace it back to the signal that produced it.
 
+**Run them in place** with the eval runner. It loads the reviewed cases (`ready`, `passing`, `failing`) from the running dashboard, sends each query through the real agent, grades the answer, and prints pass/fail per case plus a summary:
+
+```bash
+pnpm evals                       # needs ANTHROPIC_API_KEY and the dashboard running
+pnpm evals -- --write-status     # also set each case to passing/failing on Verify
+pnpm evals -- --file pulse-evals.jsonl --status all --tag refund
+```
+
+Grading reads the case's *Expected behavior*. Lines starting with `contains:`, `not contains:`, `any of: a | b` or `regex: /…/i` are checked in code; any other text is a rubric for the Sonnet judge, which sees the query, the expectation and the answer. A case passes when every check holds and the judge agrees. The runner exits non-zero if any case fails, so it can gate a release.
+
+`--record answers.json` keeps the agent's answers; `--replay answers.json` grades them again with no model calls, which is how CI exercises the runner (see `apps/simulator/evals/`). Prose-only cases are skipped in replay, since nothing can grade them without the judge.
+
 ### 6. Statistical methodology (non-negotiable)
 
 - σ-band over seeded baselines (mean ± k·σ, N ≥ 5+ runs). **No hardcoded ±%.**
@@ -138,7 +150,7 @@ Status progresses `draft → ready → passing | failing | archived`. Export to 
 
 ## Tests
 
-The detectors and the flow classifier are pure functions, so they're tested directly, with no dependencies to install (Node 22.18+):
+The detectors, the flow classifier and the eval runner's grading are pure functions, so they're tested directly, with no dependencies to install (Node 22.18+):
 
 ```
 pnpm test
