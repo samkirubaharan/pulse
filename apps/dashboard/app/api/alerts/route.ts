@@ -11,17 +11,20 @@ import { loadBaselines } from '@/lib/baselines';
 import { aggregatePerCall, aggregatePerTrace } from '@/lib/detectors';
 import { classifyTrace, isFlow } from '@/lib/flows';
 import type { Flow } from '@/lib/types';
+import { siteContext, isResponse } from '@/lib/hosted/context';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
+  const ctx = await siteContext(req);
+  if (isResponse(ctx)) return ctx;
   const flowParam = req.nextUrl.searchParams.get('flow');
   const flow: Flow = isFlow(flowParam) ? (flowParam as Flow) : 'all';
   const status = req.nextUrl.searchParams.get('status') ?? 'all';
   const minutes = Number(req.nextUrl.searchParams.get('minutes') ?? 1440);
 
-  let alerts = await recentAlerts(200);
+  let alerts = await recentAlerts(ctx.siteId, 200);
 
   if (status !== 'all') {
     alerts = alerts.filter((a) => (a.status ?? 'open') === status);
@@ -38,8 +41,8 @@ export async function GET(req: NextRequest) {
   }
 
   if (flow !== 'all') {
-    const spans = await recentSpans(minutes);
-    const baselines = loadBaselines();
+    const spans = await recentSpans(ctx.siteId, minutes);
+    const baselines = await loadBaselines(ctx.siteId);
     const calls = aggregatePerCall(spans);
     const traces = aggregatePerTrace(spans);
     const callIdx = new Map<

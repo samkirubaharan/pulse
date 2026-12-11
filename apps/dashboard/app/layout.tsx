@@ -3,12 +3,15 @@ import { Suspense } from 'react';
 import './globals.css';
 import Nav from '@/components/Nav';
 import FlowFilter from '@/components/FlowFilter';
+import AccountBadge from '@/components/AccountBadge';
 
 export const metadata: Metadata = {
   title: 'Pulse — Observability for LLMs',
   description:
     'Pulse: observability for LLMs. Observe / Alerts / Debug on top of a single stream of agent spans.',
 };
+
+export const dynamic = 'force-dynamic';
 
 export default function RootLayout({
   children,
@@ -44,9 +47,12 @@ export default function RootLayout({
                 </div>
               </div>
             </div>
-            <Suspense fallback={<div className="h-7 w-40" />}>
-              <Nav />
-            </Suspense>
+            <div className="flex items-center">
+              <Suspense fallback={<div className="h-7 w-40" />}>
+                <Nav />
+              </Suspense>
+              <AccountBadge />
+            </div>
           </div>
         </header>
         <main className="mx-auto w-full max-w-[1600px] px-6 py-6">

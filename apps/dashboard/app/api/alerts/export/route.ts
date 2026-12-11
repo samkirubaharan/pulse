@@ -1,6 +1,7 @@
 // GET /api/alerts/export?format=csv|json — download all alerts.
 import { NextRequest, NextResponse } from 'next/server';
 import { recentAlerts } from '@/lib/db';
+import { siteContext, isResponse } from '@/lib/hosted/context';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -13,8 +14,10 @@ function csvEscape(v: unknown): string {
 }
 
 export async function GET(req: NextRequest) {
+  const ctx = await siteContext(req);
+  if (isResponse(ctx)) return ctx;
   const format = req.nextUrl.searchParams.get('format') ?? 'csv';
-  const alerts = await recentAlerts(500);
+  const alerts = await recentAlerts(ctx.siteId, 500);
   if (format === 'json') {
     return new NextResponse(JSON.stringify(alerts, null, 2), {
       headers: {

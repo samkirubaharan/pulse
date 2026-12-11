@@ -7,6 +7,7 @@
 // Counts come from /api/flows; chips stay visible with 0 so the user never
 // has to guess which journeys exist.
 import { useEffect, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import type { Flow, FlowSummary } from '@/lib/types';
 import { useFlow } from '@/lib/flowClient';
 import { FLOW_DESCRIPTIONS, FLOW_LABELS, FLOW_ORDER } from '@/lib/flows';
@@ -40,7 +41,16 @@ const FLOW_TONE: Record<Flow, { active: string; dot: string }> = {
   },
 };
 
+// Pages that aren't a surface over spans (sign-in, account) show no filter.
+const NO_FILTER_PATHS = ['/login', '/account'];
+
 export default function FlowFilter() {
+  const pathname = usePathname() ?? '/';
+  if (NO_FILTER_PATHS.includes(pathname)) return null;
+  return <FlowFilterBar />;
+}
+
+function FlowFilterBar() {
   const [flow, setFlow] = useFlow();
   const [summaries, setSummaries] = useState<FlowSummary[] | null>(null);
 

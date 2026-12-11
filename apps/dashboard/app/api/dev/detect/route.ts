@@ -1,41 +1,24 @@
 // POST /api/dev/detect — DEV ONLY.
-// Runs all detectors synchronously against the current recent-spans window
+// Runs all detectors synchronously against the current site's recent spans
 // and inserts any new alerts. Useful when the HMR cron has lost its closure
 // or when you want to force-tick the pipeline without waiting 15s.
-import { NextResponse } from 'next/server';
-import { recentSpans, insertAlert, alertExistsRecently } from '@/lib/db';
-import { loadBaselines } from '@/lib/baselines';
-import { runAllDetectors } from '@/lib/detectors';
+import { NextRequest, NextResponse } from 'next/server';
+import { detectForSite } from '@/lib/cron';
+import { siteContext, isResponse } from '@/lib/hosted/context';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function POST() {
-  const spans = await recentSpans(15);
-  const baselines = loadBaselines();
-  const alerts = runAllDetectors(spans, baselines);
-
-  let inserted = 0;
-  let skipped = 0;
-  for (const a of alerts) {
-    const dup = await alertExistsRecently(a.detector, a.metric_name ?? null, 5);
-    if (dup) {
-      skipped++;
-      continue;
-    }
-    await insertAlert(a);
-    inserted++;
-  }
-
+export async function POST(req: NextRequest) {
+  const ctx = await siteContext(req, { write: true });
+  if (isResponse(ctx)) return ctx;
+  const r = await detectForSite(ctx.siteId);
   return NextResponse.json({
     ok: true,
-    span_count: spans.length,
-    detectors_returned: alerts.length,
-    inserted,
-    skipped_dup: skipped,
-    by_detector: alerts.reduce<Record<string, number>>((acc, a) => {
-      acc[a.detector] = (acc[a.detector] ?? 0) + 1;
-      return acc;
-    }, {}),
+    span_count: r.spans,
+    detectors_returned: r.returned,
+    inserted: r.inserted,
+    skipped_dup: r.skipped,
+    by_detector: r.byDetector,
   });
 }

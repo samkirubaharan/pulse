@@ -1,11 +1,16 @@
-// Baselines store — persisted as JSON at BASELINES_PATH.
+// Baselines store.
 //
 // Each metric has {mean, stddev, n}; we expose load/save helpers plus a
 // seedFromRecentSpans() that recomputes from DuckDB.
+//
+// The default site (self-hosted mode) keeps its baselines as JSON at
+// BASELINES_PATH, as before. Hosted sites keep theirs in the site_baselines
+// table; until a site seeds its own, it starts from the shipped file.
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Baselines, Span } from './types';
-import { recentSpans } from './db';
+import { recentSpans, runParams } from './db';
+import { DEFAULT_SITE_ID } from './hosted/core';
 
 const DEFAULT_METRICS = [
   'turn_count',
@@ -27,7 +32,39 @@ function emptyBaselines(): Baselines {
   return b;
 }
 
-export function loadBaselines(): Baselines {
+function fillMissing(b: Baselines): Baselines {
+  for (const m of DEFAULT_METRICS) {
+    if (!b[m]) b[m] = { mean: 0, stddev: 1, n: 0 };
+  }
+  return b;
+}
+
+/** Baselines for one site. */
+export async function loadBaselines(siteId: string): Promise<Baselines> {
+  if (siteId !== DEFAULT_SITE_ID) {
+    const rows = await runParams(`SELECT baselines FROM site_baselines WHERE site_id = ?`, [siteId]);
+    const raw = rows[0]?.baselines;
+    if (raw != null) {
+      try {
+        return fillMissing(typeof raw === 'string' ? JSON.parse(raw) : (raw as Baselines));
+      } catch {
+        /* fall through to the shipped baselines */
+      }
+    }
+  }
+  return loadFileBaselines();
+}
+
+async function saveSiteBaselines(siteId: string, b: Baselines): Promise<void> {
+  if (siteId === DEFAULT_SITE_ID) {
+    saveBaselines(b);
+    return;
+  }
+  await runParams(`DELETE FROM site_baselines WHERE site_id = ?`, [siteId]);
+  await runParams(`INSERT INTO site_baselines (site_id, baselines) VALUES (?, ?)`, [siteId, JSON.stringify(b)]);
+}
+
+function loadFileBaselines(): Baselines {
   const p = baselinesPath();
   try {
     const raw = fs.readFileSync(p, 'utf8');
@@ -122,16 +159,16 @@ function metricsFromSpans(spans: Span[]): Record<string, number[]> {
   return out;
 }
 
-export async function seedFromRecentSpans(n = 50): Promise<Baselines> {
+export async function seedFromRecentSpans(siteId: string, n = 50): Promise<Baselines> {
   // n is interpreted as "look at up to the last ~60 minutes but only keep the
   // most recent n samples per metric". For a hackathon this is honest enough.
-  const spans = await recentSpans(60);
+  const spans = await recentSpans(siteId, 60);
   const vectors = metricsFromSpans(spans);
   const b = emptyBaselines();
   for (const [metric, xs] of Object.entries(vectors)) {
     const keep = xs.slice(-n);
     b[metric] = meanStd(keep);
   }
-  saveBaselines(b);
+  await saveSiteBaselines(siteId, b);
   return b;
 }

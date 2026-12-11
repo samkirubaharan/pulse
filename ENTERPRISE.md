@@ -37,7 +37,7 @@ This doc is the candid gap list between today's Pulse and an enterprise-grade AI
 | Dataset versioning | ⬜ | ✅ | ✅ | For eval reproducibility |
 | Columnar store | ✅ | ✅ | ✅ | DuckDB; scales to single-node 100M spans |
 | Partitioning / TTL retention | ⬜ | ✅ | ✅ | Needed for multi-month history |
-| Multi-tenant isolation | ⬜ | ✅ | ✅ | Org / project / environment hierarchy |
+| Multi-tenant isolation | 🟡 | ✅ | ✅ | Hosted mode keeps each site's data apart; orgs / environments still to do |
 | S3 / ClickHouse / BigQuery sinks | ⬜ | ✅ | ✅ | Export pipeline for data teams |
 
 ## 3. Observability (Observe tab)
@@ -108,11 +108,11 @@ This doc is the candid gap list between today's Pulse and an enterprise-grade AI
 
 | Capability | Pulse | LangSmith | Arize | Notes |
 |---|---|---|---|---|
-| Orgs / projects / environments | ⬜ | ✅ | ✅ | Prerequisite for team use |
-| SSO (SAML, OIDC) | ⬜ | ✅ | ✅ | Enterprise table-stakes |
+| Orgs / projects / environments | 🟡 | ✅ | ✅ | Hosted mode has users and sites; teams and environments still to do |
+| SSO (SAML, OIDC) | 🟡 | ✅ | ✅ | Google sign-in (OIDC) in hosted mode; SAML still to do |
 | RBAC | ⬜ | ✅ | ✅ | Reader / writer / admin |
 | Audit log | ⬜ | ✅ | ✅ | Who acked what, when |
-| API keys (scoped, rotatable) | ⬜ | ✅ | ✅ | For CI + SDK auth |
+| API keys (scoped, rotatable) | 🟡 | ✅ | ✅ | Per-site ingest keys, revocable; scopes still to do |
 | PII redaction in transit + at rest | ⬜ | ✅ | ✅ | SOC2 / HIPAA / GDPR |
 | Data residency (region pinning) | ⬜ | ✅ | ✅ | EU-only ingest option |
 | Private cloud / on-prem deploy | ⬜ | ✅ | ✅ | Helm chart or docker-compose |

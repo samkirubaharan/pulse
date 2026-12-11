@@ -150,7 +150,7 @@ Grading reads the case's *Expected behavior*. Lines starting with `contains:`, `
 
 ## Tests
 
-The detectors, the flow classifier and the eval runner's grading are pure functions, so they're tested directly, with no dependencies to install (Node 22.18+):
+The detectors, the flow classifier, the eval runner's grading and hosted mode's sign-in, key and site-access rules are pure functions, so they're tested directly, with no dependencies to install (Node 22.18+):
 
 ```
 pnpm test
@@ -213,10 +213,28 @@ Open each tab and try the Flow filter at the top — every surface slices.
 
 ---
 
+## Self-hosted or hosted
+
+Pulse runs as a **self-hosted** app by default: one team, no sign-in, as in the
+quickstart above. Set `PULSE_MODE=hosted` and it becomes a **hosted** app that
+anyone can try: they sign in with Google, add their site, and send its spans
+with that site's ingest key. Each site's data is kept apart. See
+**[HOSTED.md](./HOSTED.md)** for how it works and what it needs to run.
+
+---
+
 ## API surface
 
 ### Ingestion
-- `POST /api/spans` — zod-validated span batch insert
+- `POST /api/spans` — zod-validated span batch insert (up to 1,000 spans). Hosted: `Authorization: Bearer <site ingest key>`
+
+### Accounts (hosted mode)
+- `GET /api/auth/google/start`, `GET /api/auth/google/callback`, `POST /api/auth/logout`
+- `GET | DELETE /api/account` — profile, sites and keys; delete account
+- `POST /api/account/sites`, `PATCH | DELETE /api/account/sites/[id]`
+- `POST /api/account/sites/[id]/keys`, `DELETE /api/account/sites/[id]/keys/[keyId]`
+- `POST /api/account/current` — switch the site the dashboard shows
+- `GET /api/health` — mode and missing hosted settings
 
 ### Query
 - `GET /api/stats?flow=<flow>` — Observe tiles (σ-banded)
@@ -250,7 +268,7 @@ Pulse is deliberately not:
 - a chat UI for the agent — the agent is observed, not exposed
 - a LangChain / LangGraph wrapper — hand-rolled SDK for trace fidelity
 - an OTel collector — direct POST ingestion
-- auth / multi-tenancy / RBAC (yet — see [ENTERPRISE.md](./ENTERPRISE.md))
+- RBAC or SSO beyond Google sign-in (yet — see [ENTERPRISE.md](./ENTERPRISE.md))
 - hallucination detection on its own — judge rationale carries it
 
 For the enterprise-grade parity list vs LangSmith and Arize Phoenix, see **[ENTERPRISE.md](./ENTERPRISE.md)**.
