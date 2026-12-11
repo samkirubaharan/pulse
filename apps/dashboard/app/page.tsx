@@ -22,7 +22,12 @@ import TileSkeleton from '@/components/TileSkeleton';
 import AdvisorPanel from '@/components/AdvisorPanel';
 import { useFlow } from '@/lib/flowClient';
 import { FLOW_LABELS } from '@/lib/flows';
-import type { StatsResponse, TilePoint, TileStat } from '@/lib/types';
+import type {
+  ChangeMarker,
+  StatsResponse,
+  TilePoint,
+  TileStat,
+} from '@/lib/types';
 
 const REFRESH_MS = 5000;
 const MIN_SAMPLES_FOR_BAND = 10;
@@ -203,6 +208,8 @@ export default function ObservePage() {
           subtitle="Five σ-banded signals every LLM call emits. When one moves out of band, usually several move together — that's the fingerprint."
         />
 
+        <ChangeStrip changes={stats?.changes ?? []} empty={empty} />
+
         <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-3">
           {/* 1. Turn count per task */}
           <DriftTile
@@ -211,6 +218,7 @@ export default function ObservePage() {
             factor="factor #1"
             unit="turns/trace"
             stat={stats?.turn_count}
+            markers={stats?.changes}
             firstLoad={firstLoad}
             empty={empty}
           />
@@ -222,6 +230,7 @@ export default function ObservePage() {
             factor="factor #2"
             unit="tokens/call"
             stat={stats?.output_tokens}
+            markers={stats?.changes}
             firstLoad={firstLoad}
             empty={empty}
             extra={
@@ -258,6 +267,7 @@ export default function ObservePage() {
             factor="factor #3 · paired"
             unit="tokens/call"
             stat={stats?.input_vs_cache}
+            markers={stats?.changes}
             firstLoad={firstLoad}
             empty={empty}
             paired
@@ -272,6 +282,7 @@ export default function ObservePage() {
             unit="ms"
             k={3}
             stat={stats?.latency_ms}
+            markers={stats?.changes}
             firstLoad={firstLoad}
             empty={empty}
             extraBadge={
@@ -553,6 +564,85 @@ function SectionHeading({
 
 // ---- Generic drift tile wrapper ------------------------------------------
 
+// ---- Change strip ----------------------------------------------------------
+// Lists the config changes in the window, newest first, so a band breach can
+// be read against them: violet is a change you made (prompt, model, tools,
+// KB); amber is the provider reporting a different model or service tier.
+// The same changes are drawn as dashed lines on every drift tile. With drift
+// and no line at all, nothing changed on either side — that is silent drift.
+
+const ORIGIN_CHIP: Record<ChangeMarker['origin'], string> = {
+  yours: 'bg-violet-50 text-violet-700 ring-violet-200',
+  provider: 'bg-amber-50 text-amber-700 ring-amber-200',
+};
+
+function ChangeStrip({
+  changes,
+  empty,
+}: {
+  changes: ChangeMarker[];
+  empty: boolean;
+}) {
+  if (empty) return null;
+  const recent = [...changes].reverse().slice(0, 5);
+  return (
+    <div className="mt-4 rounded-lg border border-gray-200 bg-white px-4 py-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-gray-500">
+          Changes in this window
+        </span>
+        <span className="text-[11px] text-gray-400">
+          <span className="text-violet-600">┆ your change</span>
+          {' · '}
+          <span className="text-amber-600">┆ provider change</span>
+        </span>
+      </div>
+      {recent.length === 0 ? (
+        <p className="mt-1.5 text-xs text-gray-500">
+          Pulse saw no change to prompt, model, tools or knowledge base, or to
+          the model and tier the provider reports. A band breach below with no
+          change marked is silent drift.
+        </p>
+      ) : (
+        <ul className="mt-2 flex flex-col gap-1.5">
+          {recent.map((c) => (
+            <li
+              key={`${c.t}-${c.field}`}
+              className="flex flex-wrap items-center gap-2 text-xs text-gray-700"
+            >
+              <span
+                className={[
+                  'inline-flex items-center rounded-md px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ring-1',
+                  ORIGIN_CHIP[c.origin],
+                ].join(' ')}
+              >
+                {c.origin === 'yours' ? 'yours' : 'provider'}
+              </span>
+              <span className="font-medium">{c.label}</span>
+              <span className="tabular-nums text-gray-500">
+                {c.from} → {c.to}
+              </span>
+              <span className="tabular-nums text-gray-400">
+                {new Date(c.t).toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                })}
+              </span>
+              <Link
+                href={`/traces/${encodeURIComponent(c.trace_id)}`}
+                className="text-sky-700 hover:underline"
+              >
+                first trace
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function DriftTile({
   title,
   subtitle,
@@ -567,6 +657,7 @@ function DriftTile({
   extra,
   extraBadge,
   className,
+  markers,
 }: {
   title: string;
   subtitle?: string;
@@ -581,6 +672,7 @@ function DriftTile({
   extra?: React.ReactNode;
   extraBadge?: React.ReactNode;
   className?: string;
+  markers?: ChangeMarker[];
 }) {
   const state = stateOf(stat, k);
   const breaches = breachCount(stat, k);
@@ -640,6 +732,7 @@ function DriftTile({
             companionBand={paired ? stat!.companion_band : undefined}
             companionLabel={companionLabel}
             height={160}
+            markers={markers}
           />
           {extra}
         </>
@@ -772,6 +865,7 @@ function ToolCallsTile({
               breach={state === 'breach'}
               primaryLabel="tool calls"
               height={160}
+              markers={stats?.changes}
             />
           </div>
           <div>

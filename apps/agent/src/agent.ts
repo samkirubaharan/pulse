@@ -3,8 +3,9 @@ import {
   startTrace,
   createSpan,
   flushSpans,
+  shortHash,
 } from '@pulse/telemetry';
-import { retrieve } from './retrieval';
+import { retrieve, kbVersion } from './retrieval';
 import { runTool, TOOL_SCHEMAS } from './tools';
 import { HEALTHY_PROMPT, NERFED_PROMPT } from './prompts';
 import { judgeResponse } from './judge';
@@ -44,6 +45,17 @@ function estimateCost(
   // Round to 6 decimals — plenty for per-call cost tiles.
   return Math.round(cost * 1_000_000) / 1_000_000;
 }
+
+// The developer's side of the config, fingerprinted once per process. Every
+// llm_call span carries these as config.* attrs; the dashboard draws a change
+// marker whenever one of them changes. What the provider reports back (served
+// model, service tier) goes on the span as served.* at finish time, so a model
+// or tier switch on the provider's side shows up as a marker of its own.
+const PROMPT_HASH: Record<SystemPromptMode, string> = {
+  healthy: shortHash(HEALTHY_PROMPT),
+  nerfed: shortHash(NERFED_PROMPT),
+};
+const TOOLS_HASH = shortHash(TOOL_SCHEMAS);
 
 let client: Anthropic | null = null;
 function getClient(): Anthropic {
@@ -144,6 +156,11 @@ export async function handleQuery(
       turns_this_trace: turns,
       'tool.count_this_trace': toolCallsInTrace,
       system_prompt_mode: mode,
+      'config.model': model,
+      'config.prompt': mode,
+      'config.prompt_hash': PROMPT_HASH[mode],
+      'config.tools_hash': TOOLS_HASH,
+      'config.kb_hash': kbVersion(),
     });
 
     let res: any;
@@ -181,6 +198,10 @@ export async function handleQuery(
       cache_read_tokens: cacheReadTokens,
       cost_usd: cost,
       stop_reason: res.stop_reason,
+      // What the provider says it actually ran. A change here with no change
+      // in config.model is the provider re-routing you.
+      'served.model': res.model ?? null,
+      'served.service_tier': usage.service_tier ?? null,
       nearest_doc: nearestDoc,
       nearest_score: nearestScore,
     });

@@ -10,6 +10,7 @@ import {
   aggregatePerTrace,
 } from '@/lib/detectors';
 import { classifyTrace, isFlow } from '@/lib/flows';
+import { detectChangeMarkers } from '@/lib/changes';
 import type { Flow, Span, StatsResponse, TilePoint, TileStat } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -36,6 +37,11 @@ export async function GET(req: NextRequest) {
 
   let spans = await recentSpans(1440);
   const baselines = loadBaselines();
+
+  // Change markers come from every span in the window, before any flow
+  // filter: a prompt change is a change for every slice, even one whose
+  // traces only start after it.
+  const changes = detectChangeMarkers(spans);
 
   let calls = aggregatePerCall(spans);
   let traces = aggregatePerTrace(spans);
@@ -204,6 +210,7 @@ export async function GET(req: NextRequest) {
     novel_intent: novel,
     traffic,
     output_cost: outputCost,
+    changes,
   };
   return NextResponse.json(body);
 }

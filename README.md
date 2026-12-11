@@ -138,7 +138,29 @@ Grading reads the case's *Expected behavior*. Lines starting with `contains:`, `
 
 `--record answers.json` keeps the agent's answers; `--replay answers.json` grades them again with no model calls, which is how CI exercises the runner (see `apps/simulator/evals/`). Prose-only cases are skipped in replay, since nothing can grade them without the judge.
 
-### 6. Statistical methodology (non-negotiable)
+### 6. Change markers: did I cause this drift?
+
+A σ-band tells you the agent's behaviour moved. The next question is whether you moved it. Every `llm_call` span now carries two kinds of categorical field:
+
+| Origin | Span attrs | What it is |
+|---|---|---|
+| **Yours** | `config.model`, `config.prompt` + `config.prompt_hash`, `config.tools_hash`, `config.kb_hash` | What you chose to run: requested model, system prompt, tool schemas, knowledge base |
+| **Provider** | `served.model`, `served.service_tier` | What the provider says it actually ran |
+
+The agent stamps these with `shortHash()` from `@pulse/telemetry` (first 10 hex chars of a SHA-256; objects hash with sorted keys). A **change marker** is the call where one of them took a different value from the call before. A categorical field has no σ, so any change is flagged. A served-model change on the same call as a requested-model change counts as yours. Older spans with only `model` and `system_prompt_mode` still get prompt and model markers.
+
+Markers show up in three places:
+
+- **Drift tiles:** dashed vertical lines, violet for your changes and amber for provider ones.
+- **Changes strip:** under the tiles, the last five changes with from → to, the time, and a link to the first trace on the new config.
+- **Advisor:** three notes read the drift factors either side of a marker. They compare the 10 samples before with the 10 after, stopping at the next marker, and report deltas in baseline σ.
+  - **Change impact:** what your latest change did, for example *"turns +1 (+3.3σ), output tokens +80 (+4.0σ)"*. If you meant it, reseed. If not, revert.
+  - **Provider change:** the served model or tier changed with no change on your side.
+  - **Silent drift:** two or more factors are out of band over the last 10 samples with no marker at all. That is drift you didn't cause, so don't reseed it away.
+
+`GET /api/stats` returns the markers as `changes`. The logic is pure functions in `apps/dashboard/lib/changes.ts`, tested in `tests/changes.test.ts`.
+
+### 7. Statistical methodology (non-negotiable)
 
 - σ-band over seeded baselines (mean ± k·σ, N ≥ 5+ runs). **No hardcoded ±%.**
 - Distributional gates — a single sample never fires an alert.
@@ -219,7 +241,7 @@ Open each tab and try the Flow filter at the top — every surface slices.
 - `POST /api/spans` — zod-validated span batch insert
 
 ### Query
-- `GET /api/stats?flow=<flow>` — Observe tiles (σ-banded)
+- `GET /api/stats?flow=<flow>` — Observe tiles (σ-banded) and `changes`, the change markers in the window
 - `GET /api/alerts?flow=…&status=…&minutes=…` — alert inbox
 - `GET /api/flows` — per-flow counts & judge/grounding means
 - `GET /api/traces?flow=…&minutes=…` — trace summaries for Debug

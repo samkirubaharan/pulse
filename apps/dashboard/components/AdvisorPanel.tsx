@@ -21,6 +21,7 @@ const REFRESH_MS = 15_000;
 const KIND_BUCKET: Record<AdvisorKind, 'note' | 'internalise' | 'enhance'> = {
   drift_signature: 'note',
   coverage_gap: 'note',
+  change_impact: 'internalise',
   baseline_rebase: 'internalise',
   kb_gap: 'enhance',
   eval_candidate: 'enhance',
@@ -29,6 +30,7 @@ const KIND_BUCKET: Record<AdvisorKind, 'note' | 'internalise' | 'enhance'> = {
 
 const KIND_TITLES: Record<AdvisorKind, string> = {
   drift_signature: 'Drift signature',
+  change_impact: 'Change impact',
   coverage_gap: 'Coverage gap',
   baseline_rebase: 'Baseline rebase',
   kb_gap: 'KB gap',

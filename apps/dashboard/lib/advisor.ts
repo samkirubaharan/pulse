@@ -15,6 +15,7 @@
 import type { Span, Baselines, AdvisorNote } from './types';
 import { aggregatePerCall, aggregatePerTrace } from './detectors';
 import { classifyTrace } from './flows';
+import { changeNotes } from './changes';
 
 const MIN_SAMPLES_FOR_BAND = 10;
 const K = 2;
@@ -240,6 +241,12 @@ export function generateAdvisorNotes(
         .join(', ')}. Promote from the Novel-Intent inbox to a Verify case so the next release can't regress on them.`,
     });
   }
+
+  // ── NOTES #10–12 ───────────────────────────────────────────────────────
+  // Change markers: what your latest change did to the drift factors, any
+  // provider-side model/tier change, and silent drift (factors out of band
+  // with no change marked at all). See lib/changes.ts.
+  notes.push(...changeNotes(spans, baselines));
 
   return notes;
 }
