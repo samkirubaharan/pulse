@@ -9,12 +9,20 @@
 //
 // The detectors are intentionally simple — working math, not clever math.
 import type { Span, Baselines, Alert } from './types';
+import {
+  K as K_DEFAULT,
+  K_LATENCY,
+  TAIL,
+  TOOL_MIX_TAIL,
+  JSD_CRITICAL,
+  shareRule,
+  pairedRule,
+  streakRule,
+  meanRule,
+  toolMixRule,
+} from './rules.ts';
 
-const K_DEFAULT = 2;
-const K_LATENCY = 3;
-const MIN_SAMPLES_FOR_BAND = 10;
-const CONSECUTIVE_BREACH_THRESHOLD = 3;
-const GROUNDING_FLOOR = 0.45;
+export const GROUNDING_FLOOR = 0.45;
 
 // ---- Helpers ----------------------------------------------------------------
 
@@ -159,17 +167,14 @@ export function aggregatePerTrace(spans: Span[]): PerTrace[] {
   return [...map.values()].sort((a, b) => a.last_ts.localeCompare(b.last_ts));
 }
 
-function overBand(x: number, mean: number, stddev: number, k: number): boolean {
-  if (stddev <= 0) return false;
-  return Math.abs(x - mean) > k * stddev;
-}
-
 function pctChange(value: number, mean: number): number {
   if (mean === 0) return value > 0 ? 100 : 0;
   return ((value - mean) / Math.abs(mean)) * 100;
 }
 
 // ---- Detectors --------------------------------------------------------------
+// The five band detectors go through lib/rules.ts, the same rules that colour
+// the Observe tiles, so a tile is red exactly when its detector fires.
 
 // 1. Chattiness — factor #2. Output tokens drift above baseline σ-band.
 export function detectChattiness(
@@ -177,24 +182,20 @@ export function detectChattiness(
   baselines: Baselines,
 ): Alert[] {
   const b = baselines['output_tokens'];
-  if (!b || b.n < MIN_SAMPLES_FOR_BAND) return [];
   const calls = aggregatePerCall(spans);
-  if (calls.length < 5) return [];
-  const recent = calls.slice(-10);
-  const breaches = recent.filter(
-    (c) => c.output_tokens > b.mean + K_DEFAULT * b.stddev,
-  );
-  if (breaches.length < Math.ceil(recent.length * 0.4)) return [];
+  const r = shareRule(calls.map((c) => c.output_tokens), b, K_DEFAULT, 'up');
+  if (r.state !== 'breach' || !b) return [];
   // Report the latest breaching call — the newest call may already be back
   // inside the band, which would print a negative "over baseline" headline.
-  const last = breaches[breaches.length - 1];
+  const hi = b.mean + K_DEFAULT * b.stddev;
+  const last = [...calls.slice(-TAIL)].reverse().find((c) => c.output_tokens > hi)!;
   const delta = pctChange(last.output_tokens, b.mean);
   return [
     {
       detector: 'Chattiness',
       severity: delta > 50 ? 'critical' : 'warn',
       headline: `Output tokens ${delta > 0 ? '+' : ''}${delta.toFixed(0)}% over baseline σ-band`,
-      where_text: null,
+      where_text: `${r.outside} of the last ${r.judged} calls above the band`,
       why_text: 'Model is producing more tokens per call without a corresponding content change.',
       metric_name: 'output_tokens',
       metric_value: last.output_tokens,
@@ -212,24 +213,28 @@ export function detectCacheInvalidation(
 ): Alert[] {
   const bi = baselines['input_tokens'];
   const bc = baselines['cache_read_tokens'];
-  if (!bi || !bc) return [];
-  if (bi.n < MIN_SAMPLES_FOR_BAND || bc.n < MIN_SAMPLES_FOR_BAND) return [];
   const calls = aggregatePerCall(spans);
-  if (calls.length < 5) return [];
-  const recent = calls.slice(-10);
-  const paired = recent.filter(
-    (c) =>
-      c.input_tokens > bi.mean + K_DEFAULT * bi.stddev &&
-      c.cache_read_tokens < bc.mean - K_DEFAULT * bc.stddev,
+  const r = pairedRule(
+    calls.map((c) => c.input_tokens),
+    calls.map((c) => c.cache_read_tokens),
+    bi,
+    bc,
+    K_DEFAULT,
   );
-  if (paired.length < Math.ceil(recent.length * 0.4)) return [];
-  const last = paired[paired.length - 1];
+  if (r.state !== 'breach' || !bi || !bc) return [];
+  const last = [...calls.slice(-TAIL)]
+    .reverse()
+    .find(
+      (c) =>
+        c.input_tokens > bi.mean + K_DEFAULT * bi.stddev &&
+        c.cache_read_tokens < bc.mean - K_DEFAULT * bc.stddev,
+    )!;
   return [
     {
       detector: 'Cache Invalidation',
       severity: 'warn',
       headline: `Input tokens up AND cache_read tokens down (paired σ-breach)`,
-      where_text: null,
+      where_text: `${r.outside} of the last ${r.judged} calls moved both ways`,
       why_text: 'Both halves of the cache-pair moved together — this is a real cache miss, not final-turn noise.',
       metric_name: 'input_tokens',
       metric_value: last.input_tokens,
@@ -242,33 +247,22 @@ export function detectCacheInvalidation(
   ];
 }
 
-// 3. Backend regression — factor #4. Latency breach for N consecutive calls.
+// 3. Backend regression — factor #4. The latest N calls in a row are slow.
+// A streak that has already recovered is history, not a current regression.
 export function detectBackendRegression(
   spans: Span[],
   baselines: Baselines,
 ): Alert[] {
   const b = baselines['latency_ms'];
-  if (!b || b.n < MIN_SAMPLES_FOR_BAND) return [];
   const calls = aggregatePerCall(spans);
-  if (calls.length < CONSECUTIVE_BREACH_THRESHOLD) return [];
-  let streak = 0;
-  let maxStreak = 0;
-  let last = calls[calls.length - 1];
-  for (const c of calls) {
-    if (c.latency_ms > b.mean + K_LATENCY * b.stddev) {
-      streak += 1;
-      maxStreak = Math.max(maxStreak, streak);
-      last = c;
-    } else {
-      streak = 0;
-    }
-  }
-  if (maxStreak < CONSECUTIVE_BREACH_THRESHOLD) return [];
+  const r = streakRule(calls.map((c) => c.latency_ms), b, K_LATENCY);
+  if (r.state !== 'breach' || !b) return [];
+  const last = calls[calls.length - 1];
   return [
     {
       detector: 'Backend Regression',
-      severity: maxStreak >= 5 ? 'critical' : 'warn',
-      headline: `Latency over σ-band for ${maxStreak} consecutive calls`,
+      severity: r.streak >= 5 ? 'critical' : 'warn',
+      headline: `Latency over σ-band for ${r.streak} consecutive calls`,
       where_text: null,
       why_text: 'Sustained latency breach suggests backend regression, not jitter.',
       metric_name: 'latency_ms',
@@ -281,63 +275,38 @@ export function detectBackendRegression(
 }
 
 // 4. Behavioural shift — factor #5. Composition change over tool.name frequency.
-// We use Jensen-Shannon divergence between the baseline (first half of the
-// window) and the recent (last half) distributions.
+// The last TOOL_MIX_TAIL tool calls are compared with the tool mix seeded into
+// the baseline (Jensen–Shannon divergence), so a slow drift or a lasting
+// change is still caught hours later. With no seeded mix yet, it falls back to
+// comparing the two halves of the window.
 export function detectBehaviouralShift(
   spans: Span[],
-  _baselines: Baselines,
+  baselines: Baselines,
 ): Alert[] {
-  const toolSpans = spans.filter((s) => s.kind === 'tool_call');
-  if (toolSpans.length < 20) return [];
-  const mid = Math.floor(toolSpans.length / 2);
-  const baseWindow = toolSpans.slice(0, mid);
-  const recentWindow = toolSpans.slice(mid);
-
-  const freq = (xs: Span[]): Record<string, number> => {
-    const out: Record<string, number> = {};
-    for (const s of xs) {
-      const n = (s.attrs?.['tool.name'] as string | undefined) ?? 'unknown';
-      out[n] = (out[n] ?? 0) + 1;
-    }
-    return out;
-  };
-  const toProb = (f: Record<string, number>, keys: string[]): number[] => {
-    const total = Object.values(f).reduce((a, b) => a + b, 0) || 1;
-    return keys.map((k) => (f[k] ?? 0) / total + 1e-9);
-  };
-  const fA = freq(baseWindow);
-  const fB = freq(recentWindow);
-  const keys = [...new Set([...Object.keys(fA), ...Object.keys(fB)])];
-  const p = toProb(fA, keys);
-  const q = toProb(fB, keys);
-  // Jensen-Shannon divergence (log2, 0..1).
-  const m = p.map((pi, i) => 0.5 * (pi + q[i]));
-  const kl = (a: number[], b: number[]) =>
-    a.reduce((acc, ai, i) => acc + ai * Math.log2(ai / b[i]), 0);
-  const jsd = 0.5 * kl(p, m) + 0.5 * kl(q, m);
-  if (jsd < 0.1) return [];
-
-  // Find the most-shifted tool for the headline.
-  let worst = { name: keys[0], delta: 0 };
-  keys.forEach((k, i) => {
-    const d = Math.abs(q[i] - p[i]);
-    if (d > worst.delta) worst = { name: k, delta: d };
-  });
-
-  const lastTrace = toolSpans[toolSpans.length - 1]?.trace_id ?? null;
+  const tools = spans
+    .filter((s) => s.kind === 'tool_call')
+    .sort((a, b) => a.start_ts.localeCompare(b.start_ts));
+  const names = tools.map((s) => (s.attrs?.['tool.name'] as string | undefined) ?? 'unknown');
+  const r = toolMixRule(names, baselines);
+  if (r.state !== 'breach' || r.jsd == null) return [];
+  const was = Math.round((r.was ?? 0) * 100);
+  const now = Math.round((r.now ?? 0) * 100);
   return [
     {
       detector: 'Behavioural Shift',
-      severity: jsd > 0.3 ? 'critical' : 'warn',
-      headline: `Tool-call composition shifted (JSD=${jsd.toFixed(2)}); ${worst.name} usage changed most`,
-      where_text: null,
+      severity: r.jsd > JSD_CRITICAL ? 'critical' : 'warn',
+      headline: `Tool-call composition shifted (JSD=${r.jsd.toFixed(2)}); ${r.worst} usage changed most`,
+      where_text:
+        r.against === 'baseline'
+          ? `${r.worst}: ${was}% of calls in the baseline, ${now}% of the last ${TOOL_MIX_TAIL}`
+          : `${r.worst}: ${was}% in the first half of the window, ${now}% in the second (no tool-mix baseline yet)`,
       why_text:
         'Distribution over tool invocations has moved — the agent is reaching for different tools than before.',
       metric_name: 'tool_composition_jsd',
-      metric_value: jsd,
+      metric_value: r.jsd,
       metric_mean: 0,
       metric_stddev: 0,
-      trace_id: lastTrace,
+      trace_id: tools[tools.length - 1]?.trace_id ?? null,
     },
   ];
 }
@@ -349,22 +318,19 @@ export function detectTurnStickiness(
   baselines: Baselines,
 ): Alert[] {
   const b = baselines['turn_count'];
-  if (!b || b.n < MIN_SAMPLES_FOR_BAND) return [];
   const traces = aggregatePerTrace(spans);
-  if (traces.length < 10) return [];
-  const recent = traces.slice(-10).map((t) => t.turn_count);
-  const recentMean = recent.reduce((a, c) => a + c, 0) / recent.length;
-  if (recentMean <= b.mean + K_DEFAULT * b.stddev) return [];
+  const r = meanRule(traces.map((t) => t.turn_count), b, K_DEFAULT, 'up');
+  if (r.state !== 'breach' || !b) return [];
   const last = traces[traces.length - 1];
   return [
     {
       detector: 'Turn Stickiness',
       severity: 'info',
-      headline: `Turn count plateau shifted up: recent mean ${recentMean.toFixed(1)} vs baseline ${b.mean.toFixed(1)}`,
+      headline: `Turn count plateau shifted up: recent mean ${r.mean!.toFixed(1)} vs baseline ${b.mean.toFixed(1)}`,
       where_text: null,
       why_text: 'Step-change in turns-per-task. Logged for review; will rebase baseline if stable.',
       metric_name: 'turn_count',
-      metric_value: recentMean,
+      metric_value: r.mean!,
       metric_mean: b.mean,
       metric_stddev: b.stddev,
       trace_id: last.trace_id,
@@ -477,15 +443,31 @@ export function detectPromptInjection(spans: Span[], _b: Baselines): Alert[] {
 
 // ---- Runner -----------------------------------------------------------------
 
-export function runAllDetectors(spans: Span[], baselines: Baselines): Alert[] {
+export interface RunOptions {
+  /**
+   * Per-trace event detectors (KB bypass, low grounding, prompt injection)
+   * only look at spans at or after this ISO time, so an old trace doesn't
+   * re-alert for the whole window. Band detectors always read every span.
+   */
+  eventSince?: string;
+}
+
+export function runAllDetectors(
+  spans: Span[],
+  baselines: Baselines,
+  opts: RunOptions = {},
+): Alert[] {
+  const events = opts.eventSince
+    ? spans.filter((s) => s.start_ts >= opts.eventSince!)
+    : spans;
   return [
     ...detectChattiness(spans, baselines),
     ...detectCacheInvalidation(spans, baselines),
     ...detectBackendRegression(spans, baselines),
     ...detectBehaviouralShift(spans, baselines),
     ...detectTurnStickiness(spans, baselines),
-    ...detectKBBypass(spans, baselines),
-    ...detectLowGrounding(spans, baselines),
-    ...detectPromptInjection(spans, baselines),
+    ...detectKBBypass(events, baselines),
+    ...detectLowGrounding(events, baselines),
+    ...detectPromptInjection(events, baselines),
   ];
 }

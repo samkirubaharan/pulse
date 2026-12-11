@@ -1,25 +1,24 @@
 // GET /api/alerts — current alert inbox, newest first.
 //
 // Query params:
-//   ?flow=<flow>          filter alerts to traces in this flow
+//   ?flow=<flow>          filter alerts to traces in this health flow
+//   ?journey=<id>         filter alerts to traces in this journey
 //   ?status=open|acked|resolved|all     default = all
-//   ?minutes=<n>          lookback window
+//   ?minutes=<n>          lookback window (default: the shared window)
 //
 import { NextRequest, NextResponse } from 'next/server';
 import { recentAlerts, recentSpans } from '@/lib/db';
 import { loadBaselines } from '@/lib/baselines';
-import { aggregatePerCall, aggregatePerTrace } from '@/lib/detectors';
-import { classifyTrace, isFlow } from '@/lib/flows';
-import type { Flow } from '@/lib/types';
+import { isFiltered, keepTraceIds, parseSlice } from '@/lib/slices';
+import { WINDOW_MINUTES } from '@/lib/rules';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  const flowParam = req.nextUrl.searchParams.get('flow');
-  const flow: Flow = isFlow(flowParam) ? (flowParam as Flow) : 'all';
+  const slice = parseSlice(req.nextUrl.searchParams);
   const status = req.nextUrl.searchParams.get('status') ?? 'all';
-  const minutes = Number(req.nextUrl.searchParams.get('minutes') ?? 1440);
+  const minutes = Number(req.nextUrl.searchParams.get('minutes') ?? WINDOW_MINUTES);
 
   let alerts = await recentAlerts(200);
 
@@ -37,32 +36,10 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  if (flow !== 'all') {
-    const spans = await recentSpans(minutes);
-    const baselines = loadBaselines();
-    const calls = aggregatePerCall(spans);
-    const traces = aggregatePerTrace(spans);
-    const callIdx = new Map<
-      string,
-      { output_tokens?: number; input_tokens?: number; latency_ms?: number }
-    >();
-    for (const c of calls) {
-      callIdx.set(c.trace_id, {
-        output_tokens: c.output_tokens,
-        input_tokens: c.input_tokens,
-        latency_ms: c.latency_ms,
-      });
-    }
-    const flowByTrace = new Map<string, Flow>();
-    for (const t of traces) {
-      flowByTrace.set(
-        t.trace_id,
-        classifyTrace(t, callIdx.get(t.trace_id) ?? {}, baselines),
-      );
-    }
-    alerts = alerts.filter(
-      (a) => a.trace_id != null && flowByTrace.get(a.trace_id) === flow,
-    );
+  if (isFiltered(slice)) {
+    const spans = await recentSpans(minutes > 0 ? minutes : WINDOW_MINUTES);
+    const keep = keepTraceIds(spans, loadBaselines(), slice);
+    alerts = alerts.filter((a) => a.trace_id != null && keep.has(a.trace_id));
   }
 
   return NextResponse.json(alerts);

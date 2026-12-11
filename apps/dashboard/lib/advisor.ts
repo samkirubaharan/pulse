@@ -10,12 +10,16 @@
 //                              3 for 30 traces — plateau; consider rebase").
 //   - Things to enhance      → eval candidates, KB gaps, drift signatures.
 //
-// Notes are deduplicated on (kind, title) via upsertAdvisorNote().
+// Notes are deduplicated on (kind, title) via upsertAdvisorNote(), so a
+// title must name the finding and never carry a live number: "KB gap near
+// Visa assistance" stays one note whose body updates, where "KB gap near … —
+// 4 queries" became a new note every time the count moved.
 
 import type { Span, Baselines, AdvisorNote } from './types';
-import { aggregatePerCall, aggregatePerTrace } from './detectors';
-import { classifyTrace } from './flows';
-import { changeNotes } from './changes';
+import { aggregatePerCall, aggregatePerTrace } from './detectors.ts';
+import { sliceTraces } from './slices.ts';
+import { journeyIdFromDoc, journeyLabel } from './journeys.ts';
+import { changeNotes } from './changes.ts';
 
 const MIN_SAMPLES_FOR_BAND = 10;
 const K = 2;
@@ -140,8 +144,8 @@ export function generateAdvisorNotes(
         kind: 'kb_gap',
         severity: info.count >= 5 ? 'warn' : 'info',
         metric_name: 'grounding',
-        title: `KB gap near ${doc} — ${info.count} queries landed low`,
-        body: `${info.count} queries fell below the grounding floor (0.45) with ${doc} as their nearest match. Example queries: ${info.examples.map((e) => `"${e.length > 60 ? e.slice(0, 60) + '…' : e}"`).join(', ')}. Author KB coverage near this topic, or accept the gap — then promote these queries to eval cases so the next prompt/model change can't regress them silently.`,
+        title: `KB gap near ${journeyLabel(journeyIdFromDoc(doc))}`,
+        body: `${info.count} queries in the window fell below the grounding floor (0.45) with ${doc} as their nearest match. Example queries: ${info.examples.map((e) => `"${e.length > 60 ? e.slice(0, 60) + '…' : e}"`).join(', ')}. Author KB coverage near this topic, or accept the gap — then promote these queries to eval cases so the next prompt/model change can't regress them silently.`,
       });
     }
   }
@@ -173,23 +177,8 @@ export function generateAdvisorNotes(
 
   // ── NOTE #7 ─────────────────────────────────────────────────────────────
   // Flow-distribution shift — adversarial or novel climbing against healthy.
-  const perCallIdx = new Map<string, {
-    output_tokens?: number;
-    input_tokens?: number;
-    latency_ms?: number;
-  }>();
-  for (const c of calls) {
-    perCallIdx.set(c.trace_id, {
-      output_tokens: c.output_tokens,
-      input_tokens: c.input_tokens,
-      latency_ms: c.latency_ms,
-    });
-  }
   const distro: Record<string, number> = {};
-  for (const t of traces) {
-    const f = classifyTrace(t, perCallIdx.get(t.trace_id) ?? {}, baselines);
-    distro[f] = (distro[f] ?? 0) + 1;
-  }
+  for (const sl of sliceTraces(spans, baselines)) distro[sl.flow] = (distro[sl.flow] ?? 0) + 1;
   const total = Object.values(distro).reduce((a, b) => a + b, 0) || 1;
   const nonHealthy = total - (distro['healthy'] ?? 0);
   if (nonHealthy / total >= 0.4 && total >= 10) {
@@ -202,8 +191,8 @@ export function generateAdvisorNotes(
       kind: 'coverage_gap',
       severity: 'warn',
       metric_name: 'flow_distribution',
-      title: `${Math.round((nonHealthy / total) * 100)}% of traces are not "healthy"`,
-      body: `Flow mix — ${breakdown}. Treat the non-healthy flows as a backlog: adversarial → security evals, novel → KB coverage, drift → regression evals, tool-heavy → cost/behaviour evals. Promote the examples from the Verify tab.`,
+      title: 'Many traces are not "healthy"',
+      body: `${Math.round((nonHealthy / total) * 100)}% of the last ${total} traces are not healthy. Flow mix — ${breakdown}. Treat the non-healthy flows as a backlog: adversarial → security evals, novel → KB coverage, drift → regression evals, tool-heavy → cost/behaviour evals. Promote the examples from the Verify tab.`,
     });
   }
 
@@ -235,8 +224,8 @@ export function generateAdvisorNotes(
       kind: 'eval_candidate',
       severity: 'info',
       metric_name: 'novel_intent',
-      title: `${novelExamples.length} novel-intent queries → promote to evals`,
-      body: `These queries landed below the grounding floor and are not in your test suite today: ${novelExamples
+      title: 'Novel-intent queries to promote to evals',
+      body: `${novelExamples.length} recent queries landed below the grounding floor and are not in your test suite today: ${novelExamples
         .map((q) => `"${q.length > 50 ? q.slice(0, 50) + '…' : q}"`)
         .join(', ')}. Promote from the Novel-Intent inbox to a Verify case so the next release can't regress on them.`,
     });

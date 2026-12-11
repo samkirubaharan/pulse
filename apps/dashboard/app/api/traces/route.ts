@@ -1,55 +1,39 @@
 // GET /api/traces — paginated trace summaries for the Debug tab.
 //
 // Query params:
-//   ?flow=<flow>          filter to a specific flow
-//   ?minutes=<n>          lookback window (default 1440 = 24h)
+//   ?flow=<flow>          filter to a health flow
+//   ?journey=<id>         filter to a journey
+//   ?minutes=<n>          lookback window (default: the shared window)
 //   ?limit=<n>            cap results (default 200)
 import { NextRequest, NextResponse } from 'next/server';
-import { listTraces } from '@/lib/db';
+import { listTraces, recentSpans } from '@/lib/db';
 import { loadBaselines } from '@/lib/baselines';
-import { aggregatePerCall, aggregatePerTrace } from '@/lib/detectors';
-import { classifyTrace, isFlow } from '@/lib/flows';
-import { recentSpans } from '@/lib/db';
-import type { Flow } from '@/lib/types';
+import { matches, parseSlice, sliceTraces } from '@/lib/slices';
+import { NO_RETRIEVAL } from '@/lib/journeys';
+import { WINDOW_MINUTES } from '@/lib/rules';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  const flowParam = req.nextUrl.searchParams.get('flow');
-  const flow: Flow = isFlow(flowParam) ? (flowParam as Flow) : 'all';
-  const minutes = Number(req.nextUrl.searchParams.get('minutes') ?? 1440);
+  const slice = parseSlice(req.nextUrl.searchParams);
+  const minutes = Number(req.nextUrl.searchParams.get('minutes') ?? WINDOW_MINUTES);
   const limit = Number(req.nextUrl.searchParams.get('limit') ?? 200);
 
   const summaries = await listTraces({ minutes, limit });
 
-  // Classify each summary. Reuse the detectors aggregator for parity.
+  // Classify each summary with the same slicer every other screen uses.
   const spans = await recentSpans(minutes);
-  const baselines = loadBaselines();
-  const calls = aggregatePerCall(spans);
-  const traces = aggregatePerTrace(spans);
-  const callIdx = new Map<
-    string,
-    { output_tokens?: number; input_tokens?: number; latency_ms?: number }
-  >();
-  for (const c of calls) {
-    callIdx.set(c.trace_id, {
-      output_tokens: c.output_tokens,
-      input_tokens: c.input_tokens,
-      latency_ms: c.latency_ms,
-    });
-  }
-  const traceIdx = new Map(traces.map((t) => [t.trace_id, t]));
+  const idx = new Map(sliceTraces(spans, loadBaselines()).map((s) => [s.trace.trace_id, s]));
 
   const flagged = summaries.map((s) => {
-    const t = traceIdx.get(s.trace_id);
-    const f = t
-      ? classifyTrace(t, callIdx.get(s.trace_id) ?? {}, baselines)
-      : ('healthy' as Flow);
-    return { ...s, flow: f };
+    const sl = idx.get(s.trace_id);
+    return { ...s, flow: sl?.flow ?? 'healthy', journey: sl?.journey ?? NO_RETRIEVAL };
   });
 
-  const filtered =
-    flow === 'all' ? flagged : flagged.filter((s) => s.flow === flow);
+  const filtered = flagged.filter((s) => {
+    const sl = idx.get(s.trace_id);
+    return sl ? matches(sl, slice) : slice.flow === 'all' && slice.journey === 'all';
+  });
   return NextResponse.json(filtered);
 }

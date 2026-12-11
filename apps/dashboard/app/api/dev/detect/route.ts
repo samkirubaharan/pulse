@@ -6,14 +6,16 @@ import { NextResponse } from 'next/server';
 import { recentSpans, insertAlert, alertExistsRecently } from '@/lib/db';
 import { loadBaselines } from '@/lib/baselines';
 import { runAllDetectors } from '@/lib/detectors';
+import { WINDOW_MINUTES, EVENT_WINDOW_MINUTES } from '@/lib/rules';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST() {
-  const spans = await recentSpans(15);
+  const spans = await recentSpans(WINDOW_MINUTES);
   const baselines = loadBaselines();
-  const alerts = runAllDetectors(spans, baselines);
+  const eventSince = new Date(Date.now() - EVENT_WINDOW_MINUTES * 60_000).toISOString();
+  const alerts = runAllDetectors(spans, baselines, { eventSince });
 
   let inserted = 0;
   let skipped = 0;

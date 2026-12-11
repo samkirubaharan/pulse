@@ -1,84 +1,64 @@
-// GET /api/stats — computes all 8 Observe tiles from the last 15 min of spans.
+// GET /api/stats — computes the Observe tiles from the shared window of spans.
 //
-// Supports optional ?flow=<healthy|drift|novel|adversarial|tool-heavy|all> to
-// restrict to a single user-journey slice. "all" (default) returns everything.
+// Supports ?flow=<health flow> and ?journey=<journey id> to restrict to one
+// slice. Each tile carries a `state` from lib/rules.ts — the same rule its
+// detector uses — so a red tile on all traffic means the alert has fired.
 import { NextRequest, NextResponse } from 'next/server';
 import { recentSpans } from '@/lib/db';
 import { loadBaselines } from '@/lib/baselines';
-import {
-  aggregatePerCall,
-  aggregatePerTrace,
-} from '@/lib/detectors';
-import { classifyTrace, isFlow } from '@/lib/flows';
+import { aggregatePerCall, aggregatePerTrace } from '@/lib/detectors';
+import { filterSpans, parseSlice } from '@/lib/slices';
 import { detectChangeMarkers } from '@/lib/changes';
-import type { Flow, Span, StatsResponse, TilePoint, TileStat } from '@/lib/types';
+import {
+  WINDOW_MINUTES,
+  FACTOR_RULES,
+  pairedRule,
+  toolMixRule,
+  type RuleResult,
+} from '@/lib/rules';
+import { toolNamesFromSpans } from '@/lib/seed';
+import { trafficFromSpans } from '@/lib/traffic';
+import type { StatsResponse, TilePoint, TileStat } from '@/lib/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-
-const CONSECUTIVE_BREACH_K = 3;
-const LATENCY_K = 3;
-const DEFAULT_K = 2;
 
 function emptyBand() {
   return { mean: 0, stddev: 1, n: 0 };
 }
 
-function p95(xs: number[]): number {
-  if (xs.length === 0) return 0;
-  const sorted = [...xs].sort((a, b) => a - b);
-  const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
-  return sorted[idx];
+function reason(r: RuleResult, unit: string, what: string): string {
+  if (r.state === 'muted') return 'Baseline still seeding';
+  if (r.judged === 0) return `No ${unit} yet`;
+  return `${r.outside} of the last ${r.judged} ${unit} ${what}`;
 }
 
 export async function GET(req: NextRequest) {
-  const flowParam = req.nextUrl.searchParams.get('flow');
-  const flow: Flow = isFlow(flowParam) ? (flowParam as Flow) : 'all';
+  const slice = parseSlice(req.nextUrl.searchParams);
 
-  let spans = await recentSpans(1440);
+  const all = await recentSpans(WINDOW_MINUTES);
   const baselines = loadBaselines();
 
-  // Change markers come from every span in the window, before any flow
-  // filter: a prompt change is a change for every slice, even one whose
-  // traces only start after it.
-  const changes = detectChangeMarkers(spans);
+  // Change markers come from every span in the window, before any filter: a
+  // prompt change is a change for every slice, even one whose traces only
+  // start after it.
+  const changes = detectChangeMarkers(all);
 
-  let calls = aggregatePerCall(spans);
-  let traces = aggregatePerTrace(spans);
-
-  // Flow filter — restrict traces (and the spans they came from) when the
-  // caller asks for one slice. We classify once, then rebuild the aggregates
-  // from the filtered set so tiles reflect only that flow.
-  if (flow !== 'all') {
-    const callIdx = new Map<
-      string,
-      { output_tokens?: number; input_tokens?: number; latency_ms?: number }
-    >();
-    for (const c of calls) {
-      callIdx.set(c.trace_id, {
-        output_tokens: c.output_tokens,
-        input_tokens: c.input_tokens,
-        latency_ms: c.latency_ms,
-      });
-    }
-    const keepTrace = new Set<string>();
-    for (const t of traces) {
-      if (classifyTrace(t, callIdx.get(t.trace_id) ?? {}, baselines) === flow)
-        keepTrace.add(t.trace_id);
-    }
-    spans = spans.filter((s) => keepTrace.has(s.trace_id));
-    calls = aggregatePerCall(spans);
-    traces = aggregatePerTrace(spans);
-  }
+  const spans = filterSpans(all, baselines, slice);
+  const calls = aggregatePerCall(spans);
+  const traces = aggregatePerTrace(spans);
 
   // --- 1. Turn count per task (per-trace) ---
   const turnPoints: TilePoint[] = traces.map((t) => ({
     t: t.last_ts,
     value: t.turn_count,
   }));
+  const turnRule = FACTOR_RULES.turn_count(turnPoints.map((p) => p.value), baselines['turn_count']);
   const turnStat: TileStat = {
     points: turnPoints,
     band: baselines['turn_count'] ?? emptyBand(),
+    state: turnRule.state,
+    state_reason: reason(turnRule, 'traces', 'outside the band'),
   };
 
   // --- 2. Output tokens per call ---
@@ -86,9 +66,12 @@ export async function GET(req: NextRequest) {
     t: c.start_ts,
     value: c.output_tokens,
   }));
+  const outRule = FACTOR_RULES.output_tokens(outPoints.map((p) => p.value), baselines['output_tokens']);
   const outStat: TileStat = {
     points: outPoints,
     band: baselines['output_tokens'] ?? emptyBand(),
+    state: outRule.state,
+    state_reason: reason(outRule, 'calls', 'above the band (4 fires the alert)'),
   };
 
   // --- 3. Input + cache_read paired tile ---
@@ -97,10 +80,18 @@ export async function GET(req: NextRequest) {
     value: c.input_tokens,
     companion: c.cache_read_tokens,
   }));
+  const pairRule = pairedRule(
+    pairPoints.map((p) => p.value),
+    pairPoints.map((p) => p.companion ?? 0),
+    baselines['input_tokens'],
+    baselines['cache_read_tokens'],
+  );
   const pairStat: TileStat = {
     points: pairPoints,
     band: baselines['input_tokens'] ?? emptyBand(),
     companion_band: baselines['cache_read_tokens'] ?? emptyBand(),
+    state: pairRule.state,
+    state_reason: reason(pairRule, 'calls', 'with input up and cache reads down'),
   };
 
   // --- 4. Latency with consecutive breach counter ---
@@ -109,19 +100,16 @@ export async function GET(req: NextRequest) {
     value: c.latency_ms,
   }));
   const latBand = baselines['latency_ms'] ?? emptyBand();
-  let streak = 0;
-  for (const c of calls) {
-    if (
-      latBand.n >= 1 &&
-      c.latency_ms > latBand.mean + LATENCY_K * latBand.stddev
-    )
-      streak++;
-    else streak = 0;
-  }
+  const latRule = FACTOR_RULES.latency_ms(latPoints.map((p) => p.value), baselines['latency_ms']);
   const latStat: TileStat & { consecutive_breaches: number } = {
     points: latPoints,
     band: latBand,
-    consecutive_breaches: streak,
+    consecutive_breaches: latRule.streak,
+    state: latRule.state,
+    state_reason:
+      latRule.state === 'muted'
+        ? 'Baseline still seeding'
+        : `${latRule.streak} slow calls in a row right now (3 fires the alert)`,
   };
 
   // --- 5. Tool calls per task + composition ---
@@ -129,13 +117,17 @@ export async function GET(req: NextRequest) {
     t: t.last_ts,
     value: t.tool_call_count,
   }));
+  const toolRule = FACTOR_RULES.tool_call_count(toolCountPoints.map((p) => p.value), baselines['tool_call_count']);
   const toolStat: TileStat = {
     points: toolCountPoints,
     band: baselines['tool_call_count'] ?? emptyBand(),
+    state: toolRule.state,
+    state_reason: reason(toolRule, 'traces', 'outside the band'),
   };
   const compMap: Record<string, number> = {};
   for (const t of traces) for (const n of t.tool_names) compMap[n] = (compMap[n] ?? 0) + 1;
   const composition = Object.entries(compMap).map(([name, count]) => ({ name, count }));
+  const { judged: _judged, ...toolMix } = toolMixRule(toolNamesFromSpans(spans), baselines);
 
   // --- 6a. Grounding % (retrieval-side: query↔doc similarity) ---
   const groundingSeries: TilePoint[] = traces
@@ -156,10 +148,13 @@ export async function GET(req: NextRequest) {
       t: s.start_ts,
       value: Math.round((s.attrs['judge.score'] as number) * 100),
     }));
+  const judgeRule = FACTOR_RULES.judge_score(judgePoints.map((p) => p.value), baselines['judge_score']);
   const judgeStat = {
     points: judgePoints,
     band: baselines['judge_score'] ?? emptyBand(),
     current: judgePoints.length ? judgePoints[judgePoints.length - 1].value : 0,
+    state: judgeRule.state,
+    state_reason: `${reason(judgeRule, 'answers', 'below the band')} · advisor note, no alert`,
   };
 
   // --- 7. Novel-Intent inbox ---
@@ -179,24 +174,14 @@ export async function GET(req: NextRequest) {
       t: t.last_ts,
     }));
 
-  // --- 8. Traditional strip (always green, but computed honestly) ---
-  const traffic = {
-    uptime_pct: 100,
-    p95_latency_ms: p95(calls.map((c) => c.latency_ms)),
-    error_rate_pct: 0,
-    request_count: traces.length,
-  };
+  // --- 8. Traditional strip, computed from the spans ---
+  const traffic = trafficFromSpans(spans, WINDOW_MINUTES, new Date());
 
   // Output cost overlay for tile 2
   const outputCost: TilePoint[] = calls.map((c) => ({
     t: c.start_ts,
     value: c.cost_usd,
   }));
-
-  // Reference K values are informational; they're not part of the shape but
-  // are useful for debugging the band computations.
-  void DEFAULT_K;
-  void CONSECUTIVE_BREACH_K;
 
   const body: StatsResponse = {
     turn_count: turnStat,
@@ -205,12 +190,14 @@ export async function GET(req: NextRequest) {
     latency_ms: latStat,
     tool_call_count: toolStat,
     tool_composition: composition,
+    tool_mix: toolMix,
     grounding_pct: { current: groundingPct, series: groundingSeries },
     judge_score_pct: judgeStat,
     novel_intent: novel,
     traffic,
     output_cost: outputCost,
     changes,
+    window_minutes: WINDOW_MINUTES,
   };
   return NextResponse.json(body);
 }

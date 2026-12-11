@@ -1,11 +1,15 @@
-// Detector cron. Runs every 15s inside the Next.js server process. Pulls the
-// last 15 minutes of spans, runs all 8 detectors, inserts new alerts (deduped
-// within a 5-min window on (detector, metric_name)).
+// Detector cron. Runs every 15s inside the Next.js server process. Reads the
+// same window of spans as every screen (lib/rules.ts WINDOW_MINUTES), runs all
+// 8 detectors with the same rules the tiles use, and inserts new alerts
+// (deduped within a 5-min window on (detector, metric_name)). Per-trace event
+// detectors only see the last EVENT_WINDOW_MINUTES, so one old trace doesn't
+// re-alert all day.
 import cron from 'node-cron';
 import { recentSpans, insertAlert, alertExistsRecently } from './db';
 import { loadBaselines } from './baselines';
 import { runAllDetectors } from './detectors';
 import { writeDigest } from './digestJob';
+import { WINDOW_MINUTES, EVENT_WINDOW_MINUTES } from './rules';
 
 // Daily digest schedule. Defaults to 08:00 in the server's time zone; set
 // PULSE_DIGEST_CRON (node-cron syntax) and PULSE_DIGEST_TZ (IANA name, e.g.
@@ -25,10 +29,11 @@ export function startCron(): void {
   // node-cron accepts "*/15 * * * * *" for every-15-seconds (6-field form).
   cron.schedule('*/15 * * * * *', async () => {
     try {
-      const spans = await recentSpans(15);
+      const spans = await recentSpans(WINDOW_MINUTES);
       if (spans.length === 0) return;
       const baselines = loadBaselines();
-      const alerts = runAllDetectors(spans, baselines);
+      const eventSince = new Date(Date.now() - EVENT_WINDOW_MINUTES * 60_000).toISOString();
+      const alerts = runAllDetectors(spans, baselines, { eventSince });
       for (const a of alerts) {
         const exists = await alertExistsRecently(a.detector, a.metric_name ?? null, 5);
         if (exists) continue;
