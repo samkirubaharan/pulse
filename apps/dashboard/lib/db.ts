@@ -6,6 +6,7 @@ import { DuckDBInstance, DuckDBConnection } from '@duckdb/node-api';
 import path from 'node:path';
 import fs from 'node:fs';
 import type { Span, Alert, EvalCase, AdvisorNote } from './types';
+import type { Digest } from './digest';
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS spans (
@@ -71,6 +72,14 @@ CREATE TABLE IF NOT EXISTS advisor_notes (
 );
 
 CREATE SEQUENCE IF NOT EXISTS seq_advisor_id START 1;
+
+CREATE TABLE IF NOT EXISTS digests (
+  day TEXT PRIMARY KEY,
+  generated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  verdict TEXT,
+  headline TEXT,
+  body JSON
+);
 `;
 
 // Columns that older DBs may be missing. Applied idempotently.
@@ -682,4 +691,74 @@ export async function alertExistsRecently(
   const rows = reader.getRowObjects();
   const c = rows[0] ? Number((rows[0] as any).c ?? 0) : 0;
   return c > 0;
+}
+
+// ---- Digest helpers ---------------------------------------------------------
+
+/** Alerts created in the last `hours`, oldest first. */
+export async function alertsSince(hours = 24): Promise<Alert[]> {
+  const rows = await runQuery(
+    `SELECT id, detector, severity, headline, where_text, why_text,
+            metric_name, metric_value, metric_mean, metric_stddev,
+            companion_metric_name, companion_metric_value,
+            trace_id, created_at, status, acked_at, resolved_at,
+            resolution_note, flow
+     FROM alerts
+     WHERE created_at >= (CURRENT_TIMESTAMP - INTERVAL ${Math.max(1, Math.floor(hours))} HOUR)
+     ORDER BY created_at ASC`,
+  );
+  return rows.map(rowToAlert);
+}
+
+/** One digest per day: writing the same day again replaces it. */
+export async function saveDigest(d: Digest): Promise<void> {
+  const { conn } = await getDb();
+  const del = await conn.prepare(`DELETE FROM digests WHERE day = ?`);
+  del.bindVarchar(1, d.day);
+  await del.run();
+  const prep = await conn.prepare(
+    `INSERT INTO digests (day, verdict, headline, body) VALUES (?, ?, ?, ?)`,
+  );
+  prep.bindVarchar(1, d.day);
+  prep.bindVarchar(2, d.verdict);
+  prep.bindVarchar(3, d.headline);
+  prep.bindVarchar(4, JSON.stringify(d));
+  await prep.run();
+}
+
+function rowToDigest(r: any): Digest | null {
+  try {
+    const body = typeof r.body === 'string' ? JSON.parse(r.body) : r.body;
+    return body && typeof body === 'object' ? (body as Digest) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The stored digest for `day` (YYYY-MM-DD), or the newest one. */
+export async function getDigest(day?: string | null): Promise<Digest | null> {
+  const { conn } = await getDb();
+  if (day) {
+    const prep = await conn.prepare(`SELECT body FROM digests WHERE day = ? LIMIT 1`);
+    prep.bindVarchar(1, day);
+    const r = await prep.runAndReadAll();
+    const row = r.getRowObjects()[0];
+    return row ? rowToDigest(row) : null;
+  }
+  const rows = await runQuery(`SELECT body FROM digests ORDER BY day DESC LIMIT 1`);
+  return rows[0] ? rowToDigest(rows[0]) : null;
+}
+
+/** The days that have a stored digest, newest first. */
+export async function listDigests(
+  limit = 30,
+): Promise<{ day: string; verdict: string; headline: string }[]> {
+  const rows = await runQuery(
+    `SELECT day, verdict, headline FROM digests ORDER BY day DESC LIMIT ${Math.max(1, Math.floor(limit))}`,
+  );
+  return rows.map((r: any) => ({
+    day: String(r.day),
+    verdict: String(r.verdict ?? ''),
+    headline: String(r.headline ?? ''),
+  }));
 }

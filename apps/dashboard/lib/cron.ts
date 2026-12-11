@@ -5,6 +5,13 @@ import cron from 'node-cron';
 import { recentSpans, insertAlert, alertExistsRecently } from './db';
 import { loadBaselines } from './baselines';
 import { runAllDetectors } from './detectors';
+import { writeDigest } from './digestJob';
+
+// Daily digest schedule. Defaults to 08:00 in the server's time zone; set
+// PULSE_DIGEST_CRON (node-cron syntax) and PULSE_DIGEST_TZ (IANA name, e.g.
+// Europe/London) to move it, or PULSE_DIGEST_CRON=off to turn it off.
+const DIGEST_CRON = process.env.PULSE_DIGEST_CRON ?? '0 8 * * *';
+const DIGEST_TZ = process.env.PULSE_DIGEST_TZ || undefined;
 
 declare global {
   // eslint-disable-next-line no-var
@@ -35,4 +42,26 @@ export function startCron(): void {
 
   // eslint-disable-next-line no-console
   console.log('[cron] detector loop started (every 15s)');
+
+  if (DIGEST_CRON !== 'off' && cron.validate(DIGEST_CRON)) {
+    cron.schedule(
+      DIGEST_CRON,
+      async () => {
+        try {
+          const d = await writeDigest();
+          // eslint-disable-next-line no-console
+          if (d) console.log(`[cron] digest written for ${d.day}: ${d.headline}`);
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.warn('[cron] digest failed', err);
+        }
+      },
+      DIGEST_TZ ? { timezone: DIGEST_TZ } : undefined,
+    );
+    // eslint-disable-next-line no-console
+    console.log(`[cron] daily digest scheduled (${DIGEST_CRON}${DIGEST_TZ ? ' ' + DIGEST_TZ : ''})`);
+  } else if (DIGEST_CRON !== 'off') {
+    // eslint-disable-next-line no-console
+    console.warn(`[cron] PULSE_DIGEST_CRON "${DIGEST_CRON}" isn't a valid schedule; digest off`);
+  }
 }
