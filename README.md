@@ -160,7 +160,26 @@ Markers show up in three places:
 
 `GET /api/stats` returns the markers as `changes`. The logic is pure functions in `apps/dashboard/lib/changes.ts`, tested in `tests/changes.test.ts`.
 
-### 7. Statistical methodology (non-negotiable)
+### 7. Daily digest: the day, written out
+
+The dashboard shows how the agent behaves to whoever has it open. The digest is for everyone else. Once a day Pulse reads the last 24 hours of spans and writes down, in plain words:
+
+1. **A verdict.** Steady, one thing to watch, your change moved things, the provider changed something, or silent drift (behaviour moved with nothing changed).
+2. **What changed.** Every change marker in the day, yours or the provider's, with what each one moved.
+3. **Where each drift factor ended the day**, against its normal range and against the day before.
+4. **Alerts, flows and knowledge-base misses.** Detectors that fired, grouped and worst first; how the conversations split across flows; the questions the knowledge base couldn't answer.
+5. **A "look at" list**, in order. It keeps the reseed rule: reseed the baselines after a change you meant, never to quiet silent drift.
+
+It's rule-based like the advisor, so it needs no model call or API key. Read it on the **Digest** tab, page back through earlier days, or copy it out as Markdown.
+
+| Setting | Default | |
+|---|---|---|
+| `PULSE_DIGEST_CRON` | `0 8 * * *` | When to write it (node-cron syntax). `off` turns it off. |
+| `PULSE_DIGEST_TZ` | server time zone | IANA zone for the schedule, e.g. `Europe/London`. |
+
+The logic is pure functions in `apps/dashboard/lib/digest.ts`, tested in `tests/digest.test.ts`. Digests are stored in DuckDB, one per day.
+
+### 8. Statistical methodology (non-negotiable)
 
 - σ-band over seeded baselines (mean ± k·σ, N ≥ 5+ runs). **No hardcoded ±%.**
 - Distributional gates — a single sample never fires an alert.
@@ -262,6 +281,11 @@ Open each tab and try the Flow filter at the top — every surface slices.
 ### AI Advisor
 - `GET  /api/advisor` — fresh + persisted grounded notes
 - `POST /api/advisor` — dismiss
+
+### Digest
+- `GET  /api/digest` — newest stored digest (composed on the spot if none is stored yet) and the stored days
+- `GET  /api/digest?day=YYYY-MM-DD` — one stored day; `?fresh=1` composes the last 24 hours without storing; add `&format=md` for Markdown
+- `POST /api/digest` — compose the last 24 hours now and store it
 
 ---
 

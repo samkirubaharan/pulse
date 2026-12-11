@@ -1,6 +1,7 @@
 'use client';
 
-// Nav — Observe / Alerts / Debug / Verify tabs.
+// Nav — Observe / Alerts / Debug / Verify / Digest tabs.
+// Digest is the day's behaviour written out, for whoever wasn't watching.
 // Verify is V&V (eval cases, test runs). Debug is the trace explorer.
 // Flow filter lives below the nav as a cross-cutting chip bar.
 import Link from 'next/link';
@@ -17,6 +18,7 @@ const ITEMS: NavItem[] = [
   { href: '/alerts', label: 'Alerts', tagline: 'Act' },
   { href: '/debug', label: 'Debug', tagline: 'Zoom in' },
   { href: '/verify', label: 'Verify', tagline: 'Harden' },
+  { href: '/digest', label: 'Digest', tagline: 'Read' },
 ];
 
 export default function Nav() {
