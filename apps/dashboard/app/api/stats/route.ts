@@ -11,6 +11,7 @@ import {
 } from '@/lib/detectors';
 import { classifyTrace, isFlow } from '@/lib/flows';
 import type { Flow, Span, StatsResponse, TilePoint, TileStat } from '@/lib/types';
+import { siteContext, isResponse } from '@/lib/hosted/context';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -31,11 +32,13 @@ function p95(xs: number[]): number {
 }
 
 export async function GET(req: NextRequest) {
+  const ctx = await siteContext(req);
+  if (isResponse(ctx)) return ctx;
   const flowParam = req.nextUrl.searchParams.get('flow');
   const flow: Flow = isFlow(flowParam) ? (flowParam as Flow) : 'all';
 
-  let spans = await recentSpans(1440);
-  const baselines = loadBaselines();
+  let spans = await recentSpans(ctx.siteId, 1440);
+  const baselines = await loadBaselines(ctx.siteId);
 
   let calls = aggregatePerCall(spans);
   let traces = aggregatePerTrace(spans);

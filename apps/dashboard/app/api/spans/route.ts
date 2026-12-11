@@ -1,7 +1,13 @@
 // POST /api/spans — zod-validate and bulk-insert spans.
+//
+// Self-hosted: open, or guarded by PULSE_INGEST_KEY when that is set.
+// Hosted: needs "Authorization: Bearer <ingest key>"; the key decides which
+// site the spans belong to, so a sender can only ever write to its own site.
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { insertSpans } from '@/lib/db';
+import { ingestSite, isResponse } from '@/lib/hosted/context';
+import { MAX_SPANS_PER_BATCH } from '@/lib/hosted/core';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -17,9 +23,11 @@ const SpanSchema = z.object({
   attrs: z.record(z.any()).default({}),
 });
 
-const BodySchema = z.object({ spans: z.array(SpanSchema) });
+const BodySchema = z.object({ spans: z.array(SpanSchema).max(MAX_SPANS_PER_BATCH) });
 
 export async function POST(req: NextRequest) {
+  const siteId = await ingestSite(req);
+  if (isResponse(siteId)) return siteId;
   let json: unknown;
   try {
     json = await req.json();
@@ -36,6 +44,6 @@ export async function POST(req: NextRequest) {
       { status: 400 },
     );
   }
-  const inserted = await insertSpans(parsed.data.spans);
+  const inserted = await insertSpans(siteId, parsed.data.spans);
   return NextResponse.json({ ok: true, inserted });
 }

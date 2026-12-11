@@ -31,6 +31,13 @@ function dashboardUrl(): string {
   return `http://localhost:${port}`;
 }
 
+// Hosted Pulse (and self-hosted installs that set PULSE_INGEST_KEY) needs the
+// site's ingest key on every batch. Read lazily, like the URL.
+function authHeaders(): Record<string, string> {
+  const key = process.env.PULSE_API_KEY;
+  return key && key.length > 0 ? { Authorization: `Bearer ${key}` } : {};
+}
+
 // ---- Public API -------------------------------------------------------------
 
 /** Start a new trace. Returns the new trace_id and sets it as current. */
@@ -97,7 +104,7 @@ export async function flushSpans(): Promise<void> {
     const url = `${dashboardUrl()}/api/spans`;
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ spans: batch }),
     });
     if (!res.ok) {

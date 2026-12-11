@@ -48,12 +48,19 @@ function dashboardUrl(): string {
   return `http://localhost:${process.env.DASHBOARD_PORT ?? '3000'}`;
 }
 
+// Against hosted Pulse, the site's ingest key lets the runner read and update
+// that site's eval cases without a browser sign-in.
+function authHeaders(): Record<string, string> {
+  const key = process.env.PULSE_API_KEY;
+  return key ? { Authorization: `Bearer ${key}` } : {};
+}
+
 async function loadCases(file: string | undefined): Promise<EvalCase[]> {
   if (file) return parseCases(readFileSync(userPath(file), 'utf8'));
   const url = `${dashboardUrl()}/api/evals`;
   let res: Response;
   try {
-    res = await fetch(url, { cache: 'no-store' } as RequestInit);
+    res = await fetch(url, { cache: 'no-store', headers: authHeaders() } as RequestInit);
   } catch (e) {
     throw new Error(
       `couldn't reach the dashboard at ${url} (${(e as Error).message}). ` +
@@ -72,7 +79,7 @@ async function writeBack(results: CaseResult[]): Promise<number> {
     const url = `${dashboardUrl()}/api/evals/${r.case.id}`;
     const res = await fetch(url, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ status }),
     });
     if (res.ok) written++;

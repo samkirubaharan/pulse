@@ -6,7 +6,10 @@
 // to run the simulator against a live Anthropic API.
 //
 // Call with: curl -X POST http://localhost:3000/api/dev/seed
-import { NextResponse } from 'next/server';
+// In hosted mode it seeds the signed-in user's current site, which is how
+// someone trying the hosted app can see every surface before wiring up data.
+import { NextRequest, NextResponse } from 'next/server';
+import { siteContext, isResponse } from '@/lib/hosted/context';
 import { insertSpans, insertAlert } from '@/lib/db';
 import type { Span, Alert } from '@/lib/types';
 
@@ -17,7 +20,9 @@ function iso(secondsAgo: number): string {
   return new Date(Date.now() - secondsAgo * 1000).toISOString();
 }
 
-export async function POST() {
+export async function POST(req: NextRequest) {
+  const ctx = await siteContext(req, { write: true });
+  if (isResponse(ctx)) return ctx;
   const spans: Span[] = [];
 
   // ── Trace 1: HEALTHY ──────────────────────────────────────────────────────
@@ -212,7 +217,7 @@ export async function POST() {
     },
   });
 
-  await insertSpans(spans);
+  await insertSpans(ctx.siteId, spans);
 
   // ── Alerts — one per DESIGN.md detector ───────────────────────────────────
   const baseAlert = { id: 0 as number, created_at: '' };
@@ -349,7 +354,7 @@ export async function POST() {
   ];
 
   for (const a of alerts) {
-    await insertAlert(a);
+    await insertAlert(ctx.siteId, a);
   }
 
   return NextResponse.json({

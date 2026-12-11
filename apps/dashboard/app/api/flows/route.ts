@@ -1,18 +1,21 @@
 // GET /api/flows — summarise each flow over the last 15 min of spans.
 // Returns FlowSummary[] that drives the Flow filter chips' counts.
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { recentSpans, recentAlerts } from '@/lib/db';
 import { loadBaselines } from '@/lib/baselines';
 import { aggregatePerCall, aggregatePerTrace } from '@/lib/detectors';
 import { classifyTrace, FLOW_LABELS } from '@/lib/flows';
 import type { Flow, FlowSummary } from '@/lib/types';
+import { siteContext, isResponse } from '@/lib/hosted/context';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
-  const spans = await recentSpans(1440);
-  const baselines = loadBaselines();
+export async function GET(req: NextRequest) {
+  const ctx = await siteContext(req);
+  if (isResponse(ctx)) return ctx;
+  const spans = await recentSpans(ctx.siteId, 1440);
+  const baselines = await loadBaselines(ctx.siteId);
   const calls = aggregatePerCall(spans);
   const traces = aggregatePerTrace(spans);
 
@@ -79,7 +82,7 @@ export async function GET() {
       classifyTrace(t, perCallIdx.get(t.trace_id) ?? {}, baselines),
     );
   }
-  const alerts = await recentAlerts(200);
+  const alerts = await recentAlerts(ctx.siteId, 200);
   const alertCountByFlow: Record<Flow, number> = {
     all: alerts.length,
     healthy: 0,

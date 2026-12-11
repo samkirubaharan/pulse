@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { listEvals, insertEval } from '@/lib/db';
 import { z } from 'zod';
 import type { EvalCase } from '@/lib/types';
+import { siteContext, isResponse } from '@/lib/hosted/context';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -19,12 +20,16 @@ const CreateSchema = z.object({
   trace_id: z.string().nullable().optional(),
 });
 
-export async function GET() {
-  const evals = await listEvals();
+export async function GET(req: NextRequest) {
+  const ctx = await siteContext(req, { allowKey: true });
+  if (isResponse(ctx)) return ctx;
+  const evals = await listEvals(ctx.siteId);
   return NextResponse.json(evals);
 }
 
 export async function POST(req: NextRequest) {
+  const ctx = await siteContext(req, { write: true });
+  if (isResponse(ctx)) return ctx;
   const body = await req.json().catch(() => null);
   const parsed = CreateSchema.safeParse(body);
   if (!parsed.success)
@@ -43,6 +48,6 @@ export async function POST(req: NextRequest) {
     status: 'draft',
     trace_id: parsed.data.trace_id ?? null,
   };
-  const id = await insertEval(row);
+  const id = await insertEval(ctx.siteId, row);
   return NextResponse.json({ ok: true, id });
 }

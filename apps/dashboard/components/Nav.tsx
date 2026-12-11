@@ -23,6 +23,7 @@ export default function Nav() {
   const pathname = usePathname() ?? '/';
   const sp = useSearchParams();
   const qs = sp.toString();
+  if (pathname === '/login') return null;
 
   const isActive = (href: string) => {
     if (href === '/') return pathname === '/';

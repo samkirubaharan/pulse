@@ -9,14 +9,16 @@ import type { Span, Alert, EvalCase, AdvisorNote } from './types';
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS spans (
+  site_id TEXT NOT NULL DEFAULT 'default',
   trace_id TEXT,
-  span_id TEXT PRIMARY KEY,
+  span_id TEXT NOT NULL,
   parent_span_id TEXT,
   kind TEXT,
   start_ts TIMESTAMP,
   end_ts TIMESTAMP,
   latency_ms INTEGER,
-  attrs JSON
+  attrs JSON,
+  PRIMARY KEY (site_id, span_id)
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
@@ -38,7 +40,8 @@ CREATE TABLE IF NOT EXISTS alerts (
   acked_at TIMESTAMP,
   resolved_at TIMESTAMP,
   resolution_note TEXT,
-  flow TEXT
+  flow TEXT,
+  site_id TEXT DEFAULT 'default'
 );
 
 CREATE SEQUENCE IF NOT EXISTS seq_alerts_id START 1;
@@ -54,7 +57,8 @@ CREATE TABLE IF NOT EXISTS evals (
   priority TEXT DEFAULT 'medium',
   status TEXT DEFAULT 'draft',
   trace_id TEXT,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  site_id TEXT DEFAULT 'default'
 );
 
 CREATE SEQUENCE IF NOT EXISTS seq_evals_id START 1;
@@ -67,10 +71,62 @@ CREATE TABLE IF NOT EXISTS advisor_notes (
   metric_name TEXT,
   severity TEXT,
   status TEXT DEFAULT 'open',
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  site_id TEXT DEFAULT 'default'
 );
 
 CREATE SEQUENCE IF NOT EXISTS seq_advisor_id START 1;
+
+-- Hosted mode: people, their sites, and the keys each site sends data with.
+-- Self-hosted installs create these tables too but never write to them.
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  google_sub TEXT UNIQUE,
+  email TEXT,
+  name TEXT,
+  picture TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  last_login_at TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  expires_at TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS sites (
+  id TEXT PRIMARY KEY,
+  name TEXT,
+  created_by TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS site_members (
+  site_id TEXT,
+  user_id TEXT,
+  role TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (site_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS ingest_keys (
+  id TEXT PRIMARY KEY,
+  site_id TEXT,
+  key_hash TEXT UNIQUE,
+  display_prefix TEXT,
+  label TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  last_used_at TIMESTAMP,
+  revoked_at TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS site_baselines (
+  site_id TEXT PRIMARY KEY,
+  baselines JSON,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 `;
 
 // Columns that older DBs may be missing. Applied idempotently.
@@ -80,7 +136,49 @@ const SCHEMA_UPGRADES: string[] = [
   `ALTER TABLE alerts ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMP`,
   `ALTER TABLE alerts ADD COLUMN IF NOT EXISTS resolution_note TEXT`,
   `ALTER TABLE alerts ADD COLUMN IF NOT EXISTS flow TEXT`,
+  `ALTER TABLE alerts ADD COLUMN IF NOT EXISTS site_id TEXT DEFAULT 'default'`,
+  `ALTER TABLE evals ADD COLUMN IF NOT EXISTS site_id TEXT DEFAULT 'default'`,
+  `ALTER TABLE advisor_notes ADD COLUMN IF NOT EXISTS site_id TEXT DEFAULT 'default'`,
 ];
+
+// Databases from before hosted mode keyed spans on span_id alone. Spans are
+// now keyed on (site_id, span_id), so one site can never overwrite another's
+// span by reusing an id. DuckDB can't change a primary key in place, so the
+// table is rebuilt once, with every existing span placed in the default site.
+async function migrateSpansToSites(conn: DuckDBConnection): Promise<void> {
+  const r = await conn.runAndReadAll(
+    `SELECT COUNT(*) AS c FROM information_schema.columns
+     WHERE table_name = 'spans' AND column_name = 'site_id'`,
+  );
+  if (Number((r.getRowObjects()[0] as any)?.c ?? 0) > 0) return;
+  await conn.run('BEGIN TRANSACTION');
+  try {
+    await conn.run(`
+      CREATE TABLE spans_by_site (
+        site_id TEXT NOT NULL DEFAULT 'default',
+        trace_id TEXT,
+        span_id TEXT NOT NULL,
+        parent_span_id TEXT,
+        kind TEXT,
+        start_ts TIMESTAMP,
+        end_ts TIMESTAMP,
+        latency_ms INTEGER,
+        attrs JSON,
+        PRIMARY KEY (site_id, span_id)
+      )`);
+    await conn.run(`
+      INSERT INTO spans_by_site
+        (site_id, trace_id, span_id, parent_span_id, kind, start_ts, end_ts, latency_ms, attrs)
+      SELECT 'default', trace_id, span_id, parent_span_id, kind, start_ts, end_ts, latency_ms, attrs
+      FROM spans`);
+    await conn.run('DROP TABLE spans');
+    await conn.run('ALTER TABLE spans_by_site RENAME TO spans');
+    await conn.run('COMMIT');
+  } catch (err) {
+    await conn.run('ROLLBACK');
+    throw err;
+  }
+}
 
 interface Handle {
   instance: DuckDBInstance;
@@ -113,6 +211,7 @@ async function init(): Promise<Handle> {
   for (const stmt of SCHEMA_SQL.split(';').map((s) => s.trim()).filter(Boolean)) {
     await conn.run(stmt);
   }
+  await migrateSpansToSites(conn);
   // Non-fatal migrations for existing databases (adds columns if missing).
   for (const stmt of SCHEMA_UPGRADES) {
     try {
@@ -153,7 +252,7 @@ export async function getDb(): Promise<Handle> {
 
 // ---- Span helpers -----------------------------------------------------------
 
-export async function insertSpans(spans: Span[]): Promise<number> {
+export async function insertSpans(siteId: string, spans: Span[]): Promise<number> {
   if (spans.length === 0) return 0;
   const { conn } = await getDb();
 
@@ -162,22 +261,23 @@ export async function insertSpans(spans: Span[]): Promise<number> {
   // a hackathon volume (tens-to-hundreds per burst) this is fine.
   const insertSql = `
     INSERT OR REPLACE INTO spans
-      (trace_id, span_id, parent_span_id, kind, start_ts, end_ts, latency_ms, attrs)
-    VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?)
+      (site_id, trace_id, span_id, parent_span_id, kind, start_ts, end_ts, latency_ms, attrs)
+    VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?)
   `;
 
   let inserted = 0;
   for (const s of spans) {
     const prepared = await conn.prepare(insertSql);
-    prepared.bindVarchar(1, s.trace_id);
-    prepared.bindVarchar(2, s.span_id);
-    if (s.parent_span_id == null) prepared.bindNull(3);
-    else prepared.bindVarchar(3, s.parent_span_id);
-    prepared.bindVarchar(4, s.kind);
-    prepared.bindVarchar(5, s.start_ts);
-    prepared.bindVarchar(6, s.end_ts);
-    prepared.bindInteger(7, Math.round(s.latency_ms));
-    prepared.bindVarchar(8, JSON.stringify(s.attrs ?? {}));
+    prepared.bindVarchar(1, siteId);
+    prepared.bindVarchar(2, s.trace_id);
+    prepared.bindVarchar(3, s.span_id);
+    if (s.parent_span_id == null) prepared.bindNull(4);
+    else prepared.bindVarchar(4, s.parent_span_id);
+    prepared.bindVarchar(5, s.kind);
+    prepared.bindVarchar(6, s.start_ts);
+    prepared.bindVarchar(7, s.end_ts);
+    prepared.bindInteger(8, Math.round(s.latency_ms));
+    prepared.bindVarchar(9, JSON.stringify(s.attrs ?? {}));
     await prepared.run();
     inserted++;
   }
@@ -223,14 +323,20 @@ function rowToSpan(r: any): Span {
   };
 }
 
-async function runQuery(sql: string): Promise<any[]> {
+/** Runs a query with string parameters bound in order. */
+export async function runParams(sql: string, params: Array<string | null>): Promise<any[]> {
   const { conn } = await getDb();
-  const reader = await conn.runAndReadAll(sql);
-  const rows = reader.getRowObjects();
-  return rows as any[];
+  const prep = await conn.prepare(sql);
+  params.forEach((v, i) => {
+    if (v == null) prep.bindNull(i + 1);
+    else prep.bindVarchar(i + 1, v);
+  });
+  const reader = await prep.runAndReadAll();
+  return reader.getRowObjects() as any[];
 }
 
-export async function recentSpans(minutes = 15): Promise<Span[]> {
+export async function recentSpans(siteId: string, minutes = 15): Promise<Span[]> {
+  const mins = Math.max(1, Math.min(525600, Math.floor(Number(minutes) || 15)));
   // start_ts is stored as naive TIMESTAMP but the values we insert are UTC
   // wall-clocks from ISO "...Z" strings. CURRENT_TIMESTAMP is TIMESTAMPTZ.
   // Comparing the two directly causes DuckDB to re-interpret the naive value
@@ -240,11 +346,15 @@ export async function recentSpans(minutes = 15): Promise<Span[]> {
     SELECT trace_id, span_id, parent_span_id, kind,
            start_ts, end_ts, latency_ms, attrs
     FROM spans
-    WHERE (start_ts AT TIME ZONE 'UTC') >= (CURRENT_TIMESTAMP - INTERVAL ${minutes} MINUTE)
+    WHERE site_id = ?
+      AND (start_ts AT TIME ZONE 'UTC') >= (CURRENT_TIMESTAMP - INTERVAL ${mins} MINUTE)
     ORDER BY start_ts ASC
   `;
-  const rows = await runQuery(sql);
-  return rows.map(rowToSpan);
+  const { conn } = await getDb();
+  const prep = await conn.prepare(sql);
+  prep.bindVarchar(1, siteId);
+  const reader = await prep.runAndReadAll();
+  return reader.getRowObjects().map(rowToSpan);
 }
 
 export interface TraceSummaryRow {
@@ -269,11 +379,11 @@ export interface TraceSummaryRow {
   tool_names: string[];
 }
 
-export async function listTraces(opts: {
+export async function listTraces(siteId: string, opts: {
   limit?: number;
   minutes?: number;
 } = {}): Promise<TraceSummaryRow[]> {
-  const spans = await recentSpans(opts.minutes ?? 1440);
+  const spans = await recentSpans(siteId, opts.minutes ?? 1440);
   const byId = new Map<string, Span[]>();
   for (const s of spans) {
     let arr = byId.get(s.trace_id);
@@ -371,29 +481,30 @@ export async function listTraces(opts: {
   return out.slice(0, limit);
 }
 
-export async function spansByTrace(traceId: string): Promise<Span[]> {
+export async function spansByTrace(siteId: string, traceId: string): Promise<Span[]> {
   const { conn } = await getDb();
   const prep = await conn.prepare(
     `SELECT trace_id, span_id, parent_span_id, kind, start_ts, end_ts,
             latency_ms, attrs
-     FROM spans WHERE trace_id = ? ORDER BY start_ts ASC`,
+     FROM spans WHERE site_id = ? AND trace_id = ? ORDER BY start_ts ASC`,
   );
-  prep.bindVarchar(1, traceId);
+  prep.bindVarchar(1, siteId);
+  prep.bindVarchar(2, traceId);
   const reader = await prep.runAndReadAll();
   return reader.getRowObjects().map(rowToSpan);
 }
 
 // ---- Alert helpers ----------------------------------------------------------
 
-export async function insertAlert(a: Alert): Promise<void> {
+export async function insertAlert(siteId: string, a: Alert): Promise<void> {
   const { conn } = await getDb();
   const prep = await conn.prepare(`
     INSERT INTO alerts (
       id, detector, severity, headline, where_text, why_text,
       metric_name, metric_value, metric_mean, metric_stddev,
-      companion_metric_name, companion_metric_value, trace_id
+      companion_metric_name, companion_metric_value, trace_id, flow, site_id
     ) VALUES (
-      nextval('seq_alerts_id'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      nextval('seq_alerts_id'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
     )
   `);
   prep.bindVarchar(1, a.detector);
@@ -417,6 +528,9 @@ export async function insertAlert(a: Alert): Promise<void> {
   else prep.bindDouble(11, a.companion_metric_value);
   if (a.trace_id == null) prep.bindNull(12);
   else prep.bindVarchar(12, a.trace_id);
+  if (a.flow == null) prep.bindNull(13);
+  else prep.bindVarchar(13, a.flow);
+  prep.bindVarchar(14, siteId);
   await prep.run();
 }
 
@@ -460,19 +574,22 @@ function rowToAlert(r: any): Alert {
   };
 }
 
-export async function recentAlerts(limit = 50): Promise<Alert[]> {
-  const rows = await runQuery(
+export async function recentAlerts(siteId: string, limit = 50): Promise<Alert[]> {
+  const lim = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 50)));
+  const rows = await runParams(
     `SELECT id, detector, severity, headline, where_text, why_text,
             metric_name, metric_value, metric_mean, metric_stddev,
             companion_metric_name, companion_metric_value,
             trace_id, created_at, status, acked_at, resolved_at,
             resolution_note, flow
-     FROM alerts ORDER BY created_at DESC LIMIT ${limit}`,
+     FROM alerts WHERE site_id = ? ORDER BY created_at DESC LIMIT ${lim}`,
+    [siteId],
   );
   return rows.map(rowToAlert);
 }
 
 export async function updateAlertStatus(
+  siteId: string,
   id: number,
   status: 'open' | 'acked' | 'resolved',
   note?: string | null,
@@ -480,32 +597,35 @@ export async function updateAlertStatus(
   const { conn } = await getDb();
   let sql: string;
   if (status === 'acked') {
-    sql = `UPDATE alerts SET status='acked', acked_at=CURRENT_TIMESTAMP WHERE id=?`;
+    sql = `UPDATE alerts SET status='acked', acked_at=CURRENT_TIMESTAMP WHERE id=? AND site_id=?`;
   } else if (status === 'resolved') {
-    sql = `UPDATE alerts SET status='resolved', resolved_at=CURRENT_TIMESTAMP, resolution_note=? WHERE id=?`;
+    sql = `UPDATE alerts SET status='resolved', resolved_at=CURRENT_TIMESTAMP, resolution_note=? WHERE id=? AND site_id=?`;
   } else {
-    sql = `UPDATE alerts SET status='open', acked_at=NULL, resolved_at=NULL, resolution_note=NULL WHERE id=?`;
+    sql = `UPDATE alerts SET status='open', acked_at=NULL, resolved_at=NULL, resolution_note=NULL WHERE id=? AND site_id=?`;
   }
   const prep = await conn.prepare(sql);
   if (status === 'resolved') {
     if (note == null) prep.bindNull(1);
     else prep.bindVarchar(1, note);
     prep.bindInteger(2, id);
+    prep.bindVarchar(3, siteId);
   } else {
     prep.bindInteger(1, id);
+    prep.bindVarchar(2, siteId);
   }
   await prep.run();
 }
 
-export async function bulkResolveAlerts(ids: number[]): Promise<number> {
+export async function bulkResolveAlerts(siteId: string, ids: number[]): Promise<number> {
   if (ids.length === 0) return 0;
   const { conn } = await getDb();
   let n = 0;
   for (const id of ids) {
     const prep = await conn.prepare(
-      `UPDATE alerts SET status='resolved', resolved_at=CURRENT_TIMESTAMP WHERE id=?`,
+      `UPDATE alerts SET status='resolved', resolved_at=CURRENT_TIMESTAMP WHERE id=? AND site_id=?`,
     );
     prep.bindInteger(1, id);
+    prep.bindVarchar(2, siteId);
     await prep.run();
     n++;
   }
@@ -514,14 +634,14 @@ export async function bulkResolveAlerts(ids: number[]): Promise<number> {
 
 // ---- Eval helpers -----------------------------------------------------------
 
-export async function insertEval(e: EvalCase): Promise<number> {
+export async function insertEval(siteId: string, e: EvalCase): Promise<number> {
   const { conn } = await getDb();
   const prep = await conn.prepare(`
     INSERT INTO evals (
       id, title, user_query, expected_behavior, source, source_ref,
-      tags, priority, status, trace_id
+      tags, priority, status, trace_id, site_id
     ) VALUES (
-      nextval('seq_evals_id'), ?, ?, ?, ?, ?, ?, ?, ?, ?
+      nextval('seq_evals_id'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
     )
     RETURNING id
   `);
@@ -537,16 +657,18 @@ export async function insertEval(e: EvalCase): Promise<number> {
   prep.bindVarchar(8, e.status ?? 'draft');
   if (e.trace_id == null) prep.bindNull(9);
   else prep.bindVarchar(9, e.trace_id);
+  prep.bindVarchar(10, siteId);
   const reader = await prep.runAndReadAll();
   const row = reader.getRowObjects()[0] as any;
   return Number(row?.id ?? 0);
 }
 
-export async function listEvals(): Promise<EvalCase[]> {
-  const rows = await runQuery(
+export async function listEvals(siteId: string): Promise<EvalCase[]> {
+  const rows = await runParams(
     `SELECT id, title, user_query, expected_behavior, source, source_ref,
             tags, priority, status, trace_id, created_at
-     FROM evals ORDER BY created_at DESC LIMIT 500`,
+     FROM evals WHERE site_id = ? ORDER BY created_at DESC LIMIT 500`,
+    [siteId],
   );
   return rows.map((r: any) => ({
     id: Number(r.id),
@@ -571,50 +693,55 @@ export async function listEvals(): Promise<EvalCase[]> {
 }
 
 export async function updateEvalStatus(
+  siteId: string,
   id: number,
   status: NonNullable<EvalCase['status']>,
 ): Promise<void> {
   const { conn } = await getDb();
-  const prep = await conn.prepare(`UPDATE evals SET status=? WHERE id=?`);
+  const prep = await conn.prepare(`UPDATE evals SET status=? WHERE id=? AND site_id=?`);
   prep.bindVarchar(1, status);
   prep.bindInteger(2, id);
+  prep.bindVarchar(3, siteId);
   await prep.run();
 }
 
-export async function deleteEval(id: number): Promise<void> {
+export async function deleteEval(siteId: string, id: number): Promise<void> {
   const { conn } = await getDb();
-  const prep = await conn.prepare(`DELETE FROM evals WHERE id=?`);
+  const prep = await conn.prepare(`DELETE FROM evals WHERE id=? AND site_id=?`);
   prep.bindInteger(1, id);
+  prep.bindVarchar(2, siteId);
   await prep.run();
 }
 
 // ---- Advisor helpers --------------------------------------------------------
 
-export async function upsertAdvisorNote(a: AdvisorNote): Promise<void> {
+export async function upsertAdvisorNote(siteId: string, a: AdvisorNote): Promise<void> {
   const { conn } = await getDb();
   // Dedupe on (kind, title) — the advisor re-emits the same notes each cron.
   const existing = await conn.prepare(
-    `SELECT id FROM advisor_notes WHERE kind=? AND title=? AND status='open' LIMIT 1`,
+    `SELECT id FROM advisor_notes WHERE site_id=? AND kind=? AND title=? AND status='open' LIMIT 1`,
   );
-  existing.bindVarchar(1, a.kind);
-  existing.bindVarchar(2, a.title);
+  existing.bindVarchar(1, siteId);
+  existing.bindVarchar(2, a.kind);
+  existing.bindVarchar(3, a.title);
   const er = await existing.runAndReadAll();
   const found = er.getRowObjects()[0] as any;
   if (found) {
     const upd = await conn.prepare(
-      `UPDATE advisor_notes SET body=?, metric_name=?, severity=? WHERE id=?`,
+      `UPDATE advisor_notes SET body=?, metric_name=?, severity=? WHERE id=? AND site_id=?`,
     );
     upd.bindVarchar(1, a.body);
     if (a.metric_name == null) upd.bindNull(2);
     else upd.bindVarchar(2, a.metric_name);
     upd.bindVarchar(3, a.severity ?? 'info');
     upd.bindInteger(4, Number(found.id));
+    upd.bindVarchar(5, siteId);
     await upd.run();
     return;
   }
   const prep = await conn.prepare(`
-    INSERT INTO advisor_notes (id, kind, title, body, metric_name, severity)
-    VALUES (nextval('seq_advisor_id'), ?, ?, ?, ?, ?)
+    INSERT INTO advisor_notes (id, kind, title, body, metric_name, severity, site_id)
+    VALUES (nextval('seq_advisor_id'), ?, ?, ?, ?, ?, ?)
   `);
   prep.bindVarchar(1, a.kind);
   prep.bindVarchar(2, a.title);
@@ -622,13 +749,15 @@ export async function upsertAdvisorNote(a: AdvisorNote): Promise<void> {
   if (a.metric_name == null) prep.bindNull(4);
   else prep.bindVarchar(4, a.metric_name);
   prep.bindVarchar(5, a.severity ?? 'info');
+  prep.bindVarchar(6, siteId);
   await prep.run();
 }
 
-export async function listAdvisorNotes(): Promise<AdvisorNote[]> {
-  const rows = await runQuery(
+export async function listAdvisorNotes(siteId: string): Promise<AdvisorNote[]> {
+  const rows = await runParams(
     `SELECT id, kind, title, body, metric_name, severity, status, created_at
-     FROM advisor_notes ORDER BY created_at DESC LIMIT 100`,
+     FROM advisor_notes WHERE site_id = ? ORDER BY created_at DESC LIMIT 100`,
+    [siteId],
   );
   return rows.map((r: any) => ({
     id: Number(r.id),
@@ -645,12 +774,13 @@ export async function listAdvisorNotes(): Promise<AdvisorNote[]> {
   }));
 }
 
-export async function dismissAdvisorNote(id: number): Promise<void> {
+export async function dismissAdvisorNote(siteId: string, id: number): Promise<void> {
   const { conn } = await getDb();
   const prep = await conn.prepare(
-    `UPDATE advisor_notes SET status='dismissed' WHERE id=?`,
+    `UPDATE advisor_notes SET status='dismissed' WHERE id=? AND site_id=?`,
   );
   prep.bindInteger(1, id);
+  prep.bindVarchar(2, siteId);
   await prep.run();
 }
 
@@ -659,6 +789,7 @@ export async function dismissAdvisorNote(id: number): Promise<void> {
  * the last `minutes` window. Used by the cron to avoid spamming.
  */
 export async function alertExistsRecently(
+  siteId: string,
   detector: string,
   metricName: string | null,
   minutes = 5,
@@ -666,20 +797,52 @@ export async function alertExistsRecently(
   const { conn } = await getDb();
   const prep = await conn.prepare(`
     SELECT COUNT(*) AS c FROM alerts
-    WHERE detector = ?
+    WHERE site_id = ?
+      AND detector = ?
       AND (metric_name = ? OR (metric_name IS NULL AND ? IS NULL))
-      AND created_at >= (CURRENT_TIMESTAMP - INTERVAL ${minutes} MINUTE)
+      AND created_at >= (CURRENT_TIMESTAMP - INTERVAL ${Math.max(1, Math.floor(minutes))} MINUTE)
   `);
-  prep.bindVarchar(1, detector);
+  prep.bindVarchar(1, siteId);
+  prep.bindVarchar(2, detector);
   if (metricName == null) {
-    prep.bindNull(2);
     prep.bindNull(3);
+    prep.bindNull(4);
   } else {
-    prep.bindVarchar(2, metricName);
     prep.bindVarchar(3, metricName);
+    prep.bindVarchar(4, metricName);
   }
   const reader = await prep.runAndReadAll();
   const rows = reader.getRowObjects();
   const c = rows[0] ? Number((rows[0] as any).c ?? 0) : 0;
   return c > 0;
+}
+
+/** Sites that received spans in the last `minutes`, for the detector cron. */
+export async function sitesWithRecentSpans(minutes = 15): Promise<string[]> {
+  const rows = await runParams(
+    `SELECT DISTINCT site_id FROM spans
+     WHERE (start_ts AT TIME ZONE 'UTC') >= (CURRENT_TIMESTAMP - INTERVAL ${Math.max(1, Math.floor(minutes))} MINUTE)`,
+    [],
+  );
+  return rows.map((r: any) => String(r.site_id));
+}
+
+/** Newest trace id in a site, or null. */
+export async function latestTraceId(siteId: string): Promise<string | null> {
+  const rows = await runParams(
+    `SELECT trace_id FROM spans WHERE site_id = ? ORDER BY start_ts DESC LIMIT 1`,
+    [siteId],
+  );
+  return rows[0]?.trace_id ? String(rows[0].trace_id) : null;
+}
+
+/** Deletes a site's spans and alerts (the dev "clear" button). */
+export async function clearSiteTelemetry(siteId: string): Promise<{ spans: number; alerts: number }> {
+  const count = async (t: string) =>
+    Number((await runParams(`SELECT COUNT(*) AS c FROM ${t} WHERE site_id = ?`, [siteId]))[0]?.c ?? 0);
+  const spans = await count('spans');
+  const alerts = await count('alerts');
+  await runParams(`DELETE FROM spans WHERE site_id = ?`, [siteId]);
+  await runParams(`DELETE FROM alerts WHERE site_id = ?`, [siteId]);
+  return { spans, alerts };
 }
