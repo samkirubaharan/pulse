@@ -113,3 +113,5 @@ export async function flushSpans(): Promise<void> {
     console.warn('[telemetry] flushSpans: fetch failed', err);
   }
 }
+
+export { shortHash } from './fingerprint';

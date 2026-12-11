@@ -66,6 +66,7 @@ export interface EvalCase {
 }
 
 export type AdvisorKind =
+  | 'change_impact'
   | 'eval_candidate'
   | 'baseline_rebase'
   | 'kb_gap'
@@ -132,4 +133,32 @@ export interface StatsResponse {
     request_count: number;
   };
   output_cost: TilePoint[]; // $ overlay on output tokens tile
+  changes: ChangeMarker[]; // config changes in the window, oldest first
+}
+
+// ---- Change markers --------------------------------------------------------
+// A change marker is the moment one categorical field on the llm_call spans
+// took a value it hadn't had before in the window. "yours" fields are the ones
+// the developer controls (prompt, tools, requested model, KB); "provider"
+// fields are what the provider reports it actually ran (served model, tier).
+// Drift with no marker at all is silent drift.
+
+export type ChangeOrigin = 'yours' | 'provider';
+
+export type ChangeField =
+  | 'model'
+  | 'prompt'
+  | 'tools'
+  | 'kb'
+  | 'served_model'
+  | 'service_tier';
+
+export interface ChangeMarker {
+  t: string; // ISO start_ts of the first span that carried the new value
+  field: ChangeField;
+  label: string; // human name, e.g. "System prompt"
+  origin: ChangeOrigin;
+  from: string; // previous value, display form
+  to: string; // new value, display form
+  trace_id: string;
 }

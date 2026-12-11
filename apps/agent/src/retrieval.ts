@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { shortHash } from '@pulse/telemetry';
 
 // We lazy-import @xenova/transformers because the ESM package has side effects
 // on load and we want retrieval.ts to be safe to import for code paths that
@@ -81,6 +82,28 @@ async function loadKb(): Promise<KbDoc[]> {
 
   cache = docs;
   return cache;
+}
+
+let kbVersionCache: string | null = null;
+
+/**
+ * Fingerprint of the knowledge base: every doc's name and contents. Changes
+ * whenever a doc is added, removed or edited, so the dashboard can mark the
+ * moment the KB changed. Read synchronously and cached; no embeddings needed.
+ */
+export function kbVersion(): string {
+  if (kbVersionCache) return kbVersionCache;
+  const files = fs.existsSync(KB_DIR)
+    ? fs
+        .readdirSync(KB_DIR)
+        .filter((f) => f.endsWith('.md'))
+        .sort()
+    : [];
+  const version: string = shortHash(
+    files.map((f) => [f, fs.readFileSync(path.join(KB_DIR, f), 'utf-8')]),
+  );
+  kbVersionCache = version;
+  return version;
 }
 
 export async function retrieve(

@@ -20,7 +20,7 @@ import {
   CartesianGrid,
   ReferenceLine,
 } from 'recharts';
-import type { TilePoint } from '@/lib/types';
+import type { ChangeMarker, TilePoint } from '@/lib/types';
 
 interface Props {
   points: TilePoint[];
@@ -32,7 +32,27 @@ interface Props {
   height?: number;
   /** When true, the primary line draws in rose to signal BREACH. */
   breach?: boolean;
+  /**
+   * Config changes to draw as vertical lines: violet for your changes
+   * (prompt, model, tools, KB), amber for provider-side ones (served model,
+   * service tier). Each sits on the first point at or after its time.
+   */
+  markers?: ChangeMarker[];
 }
+
+const MARKER_STROKE: Record<ChangeMarker['origin'], string> = {
+  yours: '#7c3aed', // violet-600
+  provider: '#d97706', // amber-600
+};
+
+const MARKER_SHORT: Record<ChangeMarker['field'], string> = {
+  prompt: 'prompt',
+  model: 'model',
+  tools: 'tools',
+  kb: 'KB',
+  served_model: 'served model',
+  service_tier: 'tier',
+};
 
 const MIN_SAMPLES_FOR_BAND = 10;
 
@@ -45,6 +65,7 @@ export default function BandChart({
   primaryLabel = 'value',
   height = 180,
   breach = false,
+  markers = [],
 }: Props) {
   const bandActive = band.n >= MIN_SAMPLES_FOR_BAND;
   const data = points.map((p) => ({
@@ -59,6 +80,23 @@ export default function BandChart({
     bandLow: bandActive ? Math.max(0, band.mean - k * band.stddev) : null,
     bandSpan: bandActive ? 2 * k * band.stddev : null,
   }));
+
+  // The x axis is categorical (formatted labels), so a marker has to land on
+  // an existing point. Snap each one to the first point at or after it, and
+  // merge markers that snap to the same point into one line.
+  const markerLines: Array<{ x: string; origin: ChangeMarker['origin']; text: string }> = [];
+  for (const m of markers) {
+    const hit = data.find((d) => d.t >= m.t);
+    if (!hit) continue;
+    const short = MARKER_SHORT[m.field];
+    const existing = markerLines.find((l) => l.x === hit.label);
+    if (existing) {
+      if (!existing.text.includes(short)) existing.text += ` · ${short}`;
+      if (m.origin === 'provider') existing.origin = 'provider';
+    } else {
+      markerLines.push({ x: hit.label, origin: m.origin, text: short });
+    }
+  }
 
   const primaryStroke = breach ? '#e11d48' /* rose-600 */ : '#0284c7' /* sky-600 */;
 
@@ -129,6 +167,21 @@ export default function BandChart({
               />
             </>
           )}
+          {markerLines.map((l) => (
+            <ReferenceLine
+              key={`marker-${l.x}`}
+              x={l.x}
+              stroke={MARKER_STROKE[l.origin]}
+              strokeDasharray="2 3"
+              strokeWidth={1.25}
+              label={{
+                value: l.text,
+                position: 'insideTopRight',
+                fontSize: 9,
+                fill: MARKER_STROKE[l.origin],
+              }}
+            />
+          ))}
           <Line
             type="monotone"
             dataKey="value"
