@@ -110,10 +110,35 @@ export interface TilePoint {
   companion?: number; // used for input vs cache_read pair
 }
 
+export interface JourneySummary {
+  journey: string; // nearest KB doc stem, or 'no-match' / 'no-retrieval'
+  label: string;
+  trace_count: number;
+  /** Traces in this journey per health flow. */
+  health: Record<Exclude<Flow, 'all'>, number>;
+  mean_judge_score: number | null;
+  alert_count: number;
+}
+
+export interface FlowsResponse {
+  window_minutes: number;
+  /** Health flows within the selected journey (or all journeys). */
+  flows: FlowSummary[];
+  /** Every journey in the window, busiest first, with its health mix. */
+  journeys: JourneySummary[];
+}
+
+/** Tile state from lib/rules.ts — the same rule the detector uses. */
+export type BandState = 'muted' | 'ok' | 'warn' | 'breach';
+
 export interface TileStat {
   points: TilePoint[];
   band: { mean: number; stddev: number; n: number };
   companion_band?: { mean: number; stddev: number; n: number };
+  /** Set by /api/stats from the shared rule; breach = its detector fires. */
+  state?: BandState;
+  /** One line on why, e.g. "4 of the last 10 calls above the band". */
+  state_reason?: string;
 }
 
 export interface StatsResponse {
@@ -123,15 +148,32 @@ export interface StatsResponse {
   latency_ms: TileStat & { consecutive_breaches: number };
   tool_call_count: TileStat;
   tool_composition: { name: string; count: number }[];
+  /** Behavioural-shift rule on the tool mix (same rule as the detector). */
+  tool_mix: {
+    state: BandState;
+    jsd: number | null;
+    worst: string | null;
+    was: number | null;
+    now: number | null;
+    against: 'baseline' | 'window' | null;
+  };
   grounding_pct: { current: number; series: TilePoint[] }; // retrieval-side grounding
   judge_score_pct: TileStat & { current: number }; // generation-side grounding (Sonnet judge, 0-100)
   novel_intent: { query: string; nearest_doc: string; score: number; t: string }[];
   traffic: {
-    uptime_pct: number;
     p95_latency_ms: number;
-    error_rate_pct: number;
-    request_count: number;
+    /** Share of LLM calls whose span recorded an error, 0–100; null with no calls. */
+    error_rate_pct: number | null;
+    error_count: number;
+    call_count: number;
+    request_count: number; // traces
+    /** Traces per hour over the window. */
+    requests_per_hour: number;
+    /** Requests per bucket across the window, for the sparkline. */
+    series: TilePoint[];
   };
+  /** Minutes of spans every screen reads (lib/rules.ts WINDOW_MINUTES). */
+  window_minutes: number;
   output_cost: TilePoint[]; // $ overlay on output tokens tile
   changes: ChangeMarker[]; // config changes in the window, oldest first
 }
@@ -161,4 +203,17 @@ export interface ChangeMarker {
   from: string; // previous value, display form
   to: string; // new value, display form
   trace_id: string;
+}
+
+// ---- Reseed history ----------------------------------------------------------
+// One entry each time the bands were reset after a change of your own, so a
+// reset is never silent: when, from which point, and why.
+export interface ReseedEntry {
+  at: string; // when the reseed ran
+  since: string; // first span used (the change marker's time)
+  reason: string; // what changed, in the developer's words or the marker's
+  marker?: { field: string; from: string; to: string } | null;
+  updated: string[];
+  kept: string[];
+  samples: Record<string, number>;
 }

@@ -15,7 +15,8 @@ import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { Card, Text, Title, Badge, Metric } from '@tremor/react';
 import Sparkline from '@/components/Sparkline';
-import { useFlow } from '@/lib/flowClient';
+import { useFlow, useJourney } from '@/lib/flowClient';
+import { journeyLabel } from '@/lib/journeys';
 import { FLOW_LABELS } from '@/lib/flows';
 import type { Alert, TilePoint } from '@/lib/types';
 
@@ -128,6 +129,7 @@ function PulseECG({ className = '' }: { className?: string }) {
 
 export default function AlertsPage() {
   const [flow] = useFlow();
+  const [journey] = useJourney();
   const [alerts, setAlerts] = useState<Alert[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
@@ -142,6 +144,7 @@ export default function AlertsPage() {
     try {
       const qs = new URLSearchParams();
       if (flow !== 'all') qs.set('flow', flow);
+      if (journey !== 'all') qs.set('journey', journey);
       if (statusFilter !== 'all') qs.set('status', statusFilter);
       qs.set('minutes', String(minutes));
       const res = await fetch(`/api/alerts?${qs.toString()}`, {
@@ -166,7 +169,7 @@ export default function AlertsPage() {
     const id = setInterval(refresh, REFRESH_MS);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [flow, statusFilter, minutes]);
+  }, [flow, journey, statusFilter, minutes]);
 
   const filtered = useMemo(() => {
     if (!alerts) return null;
@@ -266,6 +269,11 @@ export default function AlertsPage() {
         <div>
           <Title>
             Alerts
+            {journey !== 'all' && (
+              <span className="ml-3 text-sm font-normal text-gray-500">
+                · <span className="font-medium text-gray-700">{journeyLabel(journey)}</span>
+              </span>
+            )}
             {flow !== 'all' && (
               <span className="ml-3 text-sm font-normal text-gray-500">
                 · <span className="font-medium text-gray-700">{FLOW_LABELS[flow]}</span>{' '}

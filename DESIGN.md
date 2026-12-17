@@ -220,7 +220,7 @@ Semantic add-ons (agent-specific, built on retrieval + judge spans):
 
 6. **Grounding %** — derived from retrieval scores
 7. **Novel-Intent inbox** — queries whose top retrieval score fell below the Low-Grounding threshold, grouped by nearest KB doc
-8. **Traditional metrics strip (top, always green)** — the visual argument of the whole product
+8. **Traditional metrics strip (top; computed from the spans, so it stays green through drift unless model calls fail)** — the visual argument of the whole product
 
 ## Drift-injection mechanism (locked on Day 1)
 

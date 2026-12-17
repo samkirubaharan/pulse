@@ -4,27 +4,12 @@
 // seedFromRecentSpans() that recomputes from DuckDB.
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Baselines, Span } from './types';
+import type { Baselines, ReseedEntry } from './types';
 import { recentSpans } from './db';
-
-const DEFAULT_METRICS = [
-  'turn_count',
-  'output_tokens',
-  'input_tokens',
-  'cache_read_tokens',
-  'latency_ms',
-  'tool_call_count',
-  'judge_score',
-];
+import { DEFAULT_METRICS, emptyBaselines, seedFromSpans, type SeedResult } from './seed.ts';
 
 function baselinesPath(): string {
   return process.env.BASELINES_PATH ?? './data/baselines.json';
-}
-
-function emptyBaselines(): Baselines {
-  const b: Baselines = {};
-  for (const m of DEFAULT_METRICS) b[m] = { mean: 0, stddev: 1, n: 0 };
-  return b;
 }
 
 export function loadBaselines(): Baselines {
@@ -51,87 +36,81 @@ export function saveBaselines(b: Baselines): void {
   fs.writeFileSync(p, JSON.stringify(b, null, 2));
 }
 
-function meanStd(xs: number[]): { mean: number; stddev: number; n: number } {
-  const n = xs.length;
-  if (n === 0) return { mean: 0, stddev: 1, n: 0 };
-  const mean = xs.reduce((a, b) => a + b, 0) / n;
-  if (n === 1) return { mean, stddev: Math.max(1, Math.abs(mean) * 0.1), n };
-  const variance =
-    xs.reduce((a, x) => a + (x - mean) * (x - mean), 0) / (n - 1);
-  const stddev = Math.max(1e-6, Math.sqrt(variance));
-  return { mean, stddev, n };
+export async function seedFromRecentSpans(n = 50): Promise<Baselines> {
+  // Looks at up to the last ~60 minutes but only keeps the most recent n
+  // samples per metric. Also seeds the tool mix the behavioural-shift check
+  // compares against.
+  const spans = await recentSpans(60);
+  const { baselines } = seedFromSpans(spans, { n });
+  saveBaselines(baselines);
+  return baselines;
 }
+
+// ---- Reseed after a change -----------------------------------------------------
+// After a change of your own (a new prompt, model, KB or tool set), the old
+// bands describe the old agent: every chart stays red and the alerts keep
+// firing on a change you meant to make. Reseeding resets the bands from the
+// spans after the change, and the history records when and why, so the reset
+// itself is never silent.
+
+function historyPath(): string {
+  return process.env.BASELINES_HISTORY_PATH ?? path.join(path.dirname(baselinesPath()), 'baselines-history.json');
+}
+
+export function loadReseedHistory(): ReseedEntry[] {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(historyPath(), 'utf8'));
+    return Array.isArray(parsed) ? (parsed as ReseedEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function appendReseedHistory(e: ReseedEntry): void {
+  const p = historyPath();
+  const dir = path.dirname(p);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const all = [...loadReseedHistory(), e].slice(-200);
+  fs.writeFileSync(p, JSON.stringify(all, null, 2));
+}
+
+export class ReseedError extends Error {}
 
 /**
- * Reduce spans into the metric vectors each baseline needs. Per-call metrics
- * (tokens, latency) use one sample per llm_call; per-trace metrics (turn_count,
- * tool_call_count) use one sample per distinct trace_id; judge_score comes from
- * judge spans (0-1 → 0-100 scale for display consistency with the tile).
+ * Reseed the bands from spans at or after `since`. Metrics with fewer than 10
+ * samples since then keep their current band. Refuses when there are fewer
+ * than 10 llm_calls since the change, because a band from a handful of calls
+ * would be noise.
  */
-function metricsFromSpans(spans: Span[]): Record<string, number[]> {
-  const out: Record<string, number[]> = {
-    turn_count: [],
-    output_tokens: [],
-    input_tokens: [],
-    cache_read_tokens: [],
-    latency_ms: [],
-    tool_call_count: [],
-    judge_score: [],
+export async function reseedSince(opts: {
+  since: string;
+  reason: string;
+  marker?: ReseedEntry['marker'];
+  now?: Date;
+}): Promise<ReseedEntry & { result: SeedResult }> {
+  const now = opts.now ?? new Date();
+  const sinceMs = Date.parse(opts.since);
+  if (!Number.isFinite(sinceMs)) throw new ReseedError('since is not a valid time');
+  if (sinceMs > now.getTime()) throw new ReseedError('since is in the future');
+  const minutes = Math.min(7 * 1440, Math.ceil((now.getTime() - sinceMs) / 60_000) + 1);
+  const spans = (await recentSpans(minutes)).filter((s) => s.start_ts >= opts.since);
+  const calls = spans.filter((s) => s.kind === 'llm_call').length;
+  if (calls < 10) {
+    throw new ReseedError(
+      `Only ${calls} calls since this change; reseed needs at least 10 so the new band isn't noise.`,
+    );
+  }
+  const result = seedFromSpans(spans, { n: 200, previous: loadBaselines() });
+  saveBaselines(result.baselines);
+  const entry: ReseedEntry = {
+    at: now.toISOString(),
+    since: opts.since,
+    reason: opts.reason.slice(0, 300),
+    marker: opts.marker ?? null,
+    updated: result.updated,
+    kept: result.kept,
+    samples: result.samples,
   };
-
-  // Per-trace aggregation containers.
-  const perTrace: Record<
-    string,
-    { turns: number; toolCalls: number }
-  > = {};
-
-  for (const s of spans) {
-    const trace = (perTrace[s.trace_id] ??= { turns: 0, toolCalls: 0 });
-    if (s.kind === 'llm_call') {
-      const a = s.attrs ?? {};
-      if (typeof a.output_tokens === 'number')
-        out.output_tokens.push(a.output_tokens);
-      if (typeof a.input_tokens === 'number')
-        out.input_tokens.push(a.input_tokens);
-      if (typeof a.cache_read_tokens === 'number')
-        out.cache_read_tokens.push(a.cache_read_tokens);
-      out.latency_ms.push(s.latency_ms);
-      if (typeof a.turns_this_trace === 'number') {
-        trace.turns = Math.max(trace.turns, a.turns_this_trace);
-      } else {
-        trace.turns += 1;
-      }
-    }
-    if (s.kind === 'tool_call') {
-      trace.toolCalls += 1;
-    }
-    if (s.kind === 'judge') {
-      const score = s.attrs?.['judge.score'];
-      if (typeof score === 'number') {
-        // store as percentage so the tile/baseline share a single scale
-        out.judge_score.push(score * 100);
-      }
-    }
-  }
-
-  for (const t of Object.values(perTrace)) {
-    out.turn_count.push(t.turns);
-    out.tool_call_count.push(t.toolCalls);
-  }
-
-  return out;
-}
-
-export async function seedFromRecentSpans(n = 50): Promise<Baselines> {
-  // n is interpreted as "look at up to the last ~60 minutes but only keep the
-  // most recent n samples per metric". For a hackathon this is honest enough.
-  const spans = await recentSpans(60);
-  const vectors = metricsFromSpans(spans);
-  const b = emptyBaselines();
-  for (const [metric, xs] of Object.entries(vectors)) {
-    const keep = xs.slice(-n);
-    b[metric] = meanStd(keep);
-  }
-  saveBaselines(b);
-  return b;
+  appendReseedHistory(entry);
+  return { ...entry, result };
 }

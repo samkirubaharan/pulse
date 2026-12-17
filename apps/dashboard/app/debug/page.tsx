@@ -12,7 +12,8 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { useFlow } from '@/lib/flowClient';
+import { useFlow, useJourney } from '@/lib/flowClient';
+import { journeyLabel } from '@/lib/journeys';
 import { FLOW_LABELS } from '@/lib/flows';
 import type { Flow } from '@/lib/types';
 
@@ -71,6 +72,7 @@ const FLOW_DOT: Record<Flow, string> = {
 
 export default function DebugPage() {
   const [flow] = useFlow();
+  const [journey] = useJourney();
   const [rows, setRows] = useState<TraceRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState('');
@@ -81,6 +83,7 @@ export default function DebugPage() {
     let cancelled = false;
     const qs = new URLSearchParams();
     if (flow !== 'all') qs.set('flow', flow);
+      if (journey !== 'all') qs.set('journey', journey);
     qs.set('minutes', String(minutes));
     const tick = async () => {
       try {
@@ -103,7 +106,7 @@ export default function DebugPage() {
       cancelled = true;
       clearInterval(id);
     };
-  }, [flow, minutes]);
+  }, [flow, journey, minutes]);
 
   const filtered = useMemo(() => {
     if (!rows) return null;
@@ -153,6 +156,11 @@ export default function DebugPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-gray-900">
           Debug
+          {journey !== 'all' && (
+            <span className="ml-3 align-middle text-sm font-normal text-gray-500">
+              · <span className="font-medium text-gray-700">{journeyLabel(journey)}</span>
+            </span>
+          )}
           {flow !== 'all' && (
             <span className="ml-3 align-middle text-sm font-normal text-gray-500">
               · <span className="font-medium text-gray-700">{FLOW_LABELS[flow]}</span> slice

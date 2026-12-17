@@ -30,9 +30,13 @@ That loop is Pulse. Four surfaces, one span stream.
 | **Debug** | Engineers | What happened on *this specific trace*? What's the behavioural context? |
 | **Verify** | QA, platform teams | Which production observations do I need to lock in as eval cases? |
 
-### Cross-cutting: Flows
+### Cross-cutting: journeys and health
 
-Every surface respects a **Flow filter** — the user-journey slice:
+Every surface respects one filter with two rows.
+
+**Journey** is what the user came to do: the knowledge-base document their question landed nearest to, such as *Registration and passes* or *Visa assistance*. Questions that match nothing well enough (below the 0.45 grounding floor) are **No KB match**, and traces with no retrieval at all are **No retrieval**. Each journey chip carries a small bar of its health mix, so a struggling journey stands out before you click it.
+
+**Health** is how the run went, counted inside the chosen journey:
 
 - **Healthy** — the baseline shape
 - **Drift** — σ-band breaches across the primary numeric factors
@@ -40,7 +44,11 @@ Every surface respects a **Flow filter** — the user-journey slice:
 - **Adversarial** — prompt-injection or jailbreak patterns in the user query
 - **Tool-heavy** — more loops, more cost, more places to go wrong
 
-Pick a slice once on any tab; every other tab inherits it via `?flow=<flow>` on the URL.
+A trace is judged on its worst model call, not its last one, so a trace whose first call blew the output-token band still counts as drift. Pick a slice once on any tab; every other tab inherits it via `?journey=<id>&flow=<flow>` on the URL. The classification lives in one place, `apps/dashboard/lib/slices.ts`.
+
+### Cross-cutting: one rule, one window
+
+Every screen reads the same window of spans (24 hours by default, `PULSE_WINDOW_MINUTES` to change it), and every drift tile is judged by the same rule as its detector (`apps/dashboard/lib/rules.ts`). A tile on all traffic is red exactly when its alert fires, and amber when it is halfway there. Each tile says why in one line, such as *"4 of the last 10 calls above the band"*. The per-trace event detectors (KB bypass, low grounding, prompt injection) only look at the last 15 minutes, so one old trace doesn't re-alert all day.
 
 ![Observe filtered to the Drift flow — tiles waiting for data, chip is live red](docs/screenshot-flow-drift.png)
 
@@ -155,6 +163,8 @@ Markers show up in three places:
 - **Changes strip:** under the tiles, the last five changes with from → to, the time, and a link to the first trace on the new config.
 - **Advisor:** three notes read the drift factors either side of a marker. They compare the 10 samples before with the 10 after, stopping at the next marker, and report deltas in baseline σ.
   - **Change impact:** what your latest change did, for example *"turns +1 (+3.3σ), output tokens +80 (+4.0σ)"*. If you meant it, reseed. If not, revert.
+
+**Reseed after this change.** Your own latest change in the strip has a *Reseed after this change* button. It asks why, then resets the normal ranges from the calls after the change and records when, from which point and why in `data/baselines-history.json`. It needs at least 10 calls since the change, and a metric with fewer than 10 new samples keeps its old range. Provider changes get no button: those are what Pulse is there to catch. The strip shows the last reseed and its reason, so a reset is never silent.
   - **Provider change:** the served model or tier changed with no change on your side.
   - **Silent drift:** two or more factors are out of band over the last 10 samples with no marker at all. That is drift you didn't cause, so don't reseed it away.
 
@@ -184,14 +194,15 @@ The logic is pure functions in `apps/dashboard/lib/digest.ts`, tested in `tests/
 - σ-band over seeded baselines (mean ± k·σ, N ≥ 5+ runs). **No hardcoded ±%.**
 - Distributional gates — a single sample never fires an alert.
 - Multi-metric pairing — some signals mean nothing alone (factor #3 is the canonical case).
-- Consecutive-breach rule — latency requires ≥3 consecutive out-of-band to fire.
+- Consecutive-breach rule — latency fires on the latest 3 calls in a row out of band; a streak that has recovered is history.
+- Tool mix is compared with the mix seeded into the baseline (Jensen–Shannon divergence over the last 20 tool calls), so a slow drift or a lasting shift is still caught hours later. With no seeded mix yet it compares the two halves of the window.
 - Step-change tolerance — plateaus rebase, not spam.
 
 ---
 
 ## Tests
 
-The detectors, the flow classifier and the eval runner's grading are pure functions, so they're tested directly, with no dependencies to install (Node 22.18+):
+The detectors, the shared rules, the journey and flow classifier, the traffic strip and the eval runner's grading are pure functions, so they're tested directly, with no dependencies to install (Node 22.18+):
 
 ```
 pnpm test
@@ -260,10 +271,10 @@ Open each tab and try the Flow filter at the top — every surface slices.
 - `POST /api/spans` — zod-validated span batch insert
 
 ### Query
-- `GET /api/stats?flow=<flow>` — Observe tiles (σ-banded) and `changes`, the change markers in the window
-- `GET /api/alerts?flow=…&status=…&minutes=…` — alert inbox
-- `GET /api/flows` — per-flow counts & judge/grounding means
-- `GET /api/traces?flow=…&minutes=…` — trace summaries for Debug
+- `GET /api/stats?journey=<id>&flow=<flow>` — Observe tiles (σ-banded, each with its `state` from the shared rule), the traffic strip, and `changes`, the change markers in the window
+- `GET /api/alerts?journey=…&flow=…&status=…&minutes=…` — alert inbox
+- `GET /api/flows?journey=<id>` — `{ window_minutes, flows, journeys }`: each journey with its health mix, and health counts inside the chosen journey
+- `GET /api/traces?journey=…&flow=…&minutes=…` — trace summaries for Debug
 - `GET /api/traces/[id]` — one trace, all spans
 
 ### Lifecycle
@@ -279,8 +290,12 @@ Open each tab and try the Flow filter at the top — every surface slices.
 - `GET  /api/evals/export?format=jsonl|json`
 
 ### AI Advisor
-- `GET  /api/advisor` — fresh + persisted grounded notes
+- `GET  /api/advisor` — fresh + persisted grounded notes. Titles are stable (*"KB gap near Visa assistance"*); the counts are in the body, so a note updates instead of being added again.
 - `POST /api/advisor` — dismiss
+
+### Baselines
+- `POST /api/baselines/reseed` — `{ since, reason, marker? }`: reset the bands from the spans after a change of yours, and record it
+- `GET  /api/baselines/reseed` — the reseed history, newest first
 
 ### Digest
 - `GET  /api/digest` — newest stored digest (composed on the spot if none is stored yet) and the stored days

@@ -11,7 +11,7 @@
 // Polls /api/stats every 5s. First paint shows skeletons that match the
 // final tile shape so there's no layout jump. Once connected, if the request
 // count is still zero we swap to a friendly "Waiting for spans" empty state.
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { BarChart } from '@tremor/react';
 import BandChart from '@/components/BandChart';
@@ -20,10 +20,12 @@ import Tile, { type TileState } from '@/components/Tile';
 import EmptyState from '@/components/EmptyState';
 import TileSkeleton from '@/components/TileSkeleton';
 import AdvisorPanel from '@/components/AdvisorPanel';
-import { useFlow } from '@/lib/flowClient';
+import { applySlice, sliceLabel, useFlow, useJourney } from '@/lib/flowClient';
 import { FLOW_LABELS } from '@/lib/flows';
+import { windowLabel } from '@/lib/rules';
 import type {
   ChangeMarker,
+  ReseedEntry,
   StatsResponse,
   TilePoint,
   TileStat,
@@ -67,6 +69,9 @@ function stateOf(
   tailN = 3,
 ): TileState {
   if (!stat) return 'muted';
+  // The server judges each tile with the same rule its detector uses
+  // (lib/rules.ts); the local rule below only covers an older server.
+  if (stat.state) return stat.state;
   if (stat.band.n < MIN_SAMPLES_FOR_BAND) return 'muted';
   const tail = stat.points.slice(-tailN);
   if (tail.length === 0) return 'ok';
@@ -143,10 +148,12 @@ export default function ObservePage() {
   const [error, setError] = useState<string | null>(null);
   const [firstLoad, setFirstLoad] = useState(true);
   const [flow] = useFlow();
+  const [journey] = useJourney();
 
   useEffect(() => {
     let cancelled = false;
-    const qs = flow === 'all' ? '' : `?flow=${encodeURIComponent(flow)}`;
+    const q = applySlice(new URLSearchParams(), flow, journey).toString();
+    const qs = q ? `?${q}` : '';
     const tick = async () => {
       try {
         const res = await fetch(`/api/stats${qs}`, { cache: 'no-store' });
@@ -170,7 +177,7 @@ export default function ObservePage() {
       cancelled = true;
       clearInterval(id);
     };
-  }, [flow]);
+  }, [flow, journey]);
 
   const empty = !stats || stats.traffic.request_count === 0;
   const phase = useMemo(() => derivePhase(stats), [stats]);
@@ -181,7 +188,7 @@ export default function ObservePage() {
       <PageHeader
         phase={phase}
         lastUpdated={stats ? new Date() : null}
-        flowLabel={flow !== 'all' ? FLOW_LABELS[flow] : null}
+        flowLabel={sliceLabel(flow !== 'all' ? FLOW_LABELS[flow] : null, journey)}
       />
 
       {/* ======================= AI Advisor ========================== */}
@@ -203,7 +210,7 @@ export default function ObservePage() {
       <section aria-labelledby="drift-heading">
         <SectionHeading
           id="drift-heading"
-          eyebrow="Below the green strip"
+          eyebrow="Below the traditional strip"
           title="What your dashboard misses"
           subtitle="Five σ-banded signals every LLM call emits. When one moves out of band, usually several move together — that's the fingerprint."
         />
@@ -277,7 +284,7 @@ export default function ObservePage() {
           {/* 4. Latency */}
           <DriftTile
             title="Latency"
-            subtitle="Wider σ-band (k=3), fires after 3 consecutive breaches"
+            subtitle="Wider σ-band (k=3), fires on 3 slow calls in a row"
             factor="factor #4"
             unit="ms"
             k={3}
@@ -324,7 +331,10 @@ export default function ObservePage() {
       </section>
 
       <footer className="mt-2 flex items-center justify-between text-xs text-gray-400">
-        <span>refreshes every 5 s · last 15 minutes of spans</span>
+        <span>
+          refreshes every 5 s · {stats ? windowLabel(stats.window_minutes) : 'shared window'} of spans
+          · a tile turns red when its alert fires
+        </span>
         <span className="tabular-nums">
           {stats
             ? `${fmt(stats.traffic.request_count)} traces observed`
@@ -405,6 +415,22 @@ function PageHeader({
 
 // ---- Hero top strip --------------------------------------------------------
 
+type StatTone = 'ok' | 'warn' | 'breach' | 'neutral';
+
+function errorTone(pct: number | null): StatTone {
+  if (pct == null) return 'neutral';
+  if (pct >= 5) return 'breach';
+  if (pct >= 1) return 'warn';
+  return 'ok';
+}
+
+/**
+ * The traditional strip, from the spans themselves: requests, LLM-call
+ * errors, p95 latency. These can all look fine while the agent drifts, which
+ * is the point of the tiles below — but they are real numbers, not a
+ * constant "100% uptime" over a drawn flatline. Uptime isn't shown: pulse
+ * only sees requests that reached the agent, so a down agent looks quiet.
+ */
 function HeroStrip({
   stats,
   firstLoad,
@@ -412,67 +438,72 @@ function HeroStrip({
   stats: StatsResponse | null;
   firstLoad: boolean;
 }) {
-  // Build fake flatline sparkline points so the "always green" argument has a
-  // visible shape — in healthy state the lines look placidly flat.
-  const flatline: TilePoint[] = useMemo(() => {
-    const now = Date.now();
-    return Array.from({ length: 24 }, (_, i) => ({
-      t: new Date(now - (24 - i) * 30_000).toISOString(),
-      value: 1 + Math.sin(i / 3) * 0.05,
-    }));
-  }, []);
+  const t = stats?.traffic;
+  const win = stats ? windowLabel(stats.window_minutes) : '';
+  const eTone = errorTone(t?.error_rate_pct ?? null);
+  const headline =
+    !t || t.call_count === 0
+      ? 'Traditional metrics'
+      : eTone === 'ok'
+      ? 'Traditional metrics look fine'
+      : 'Traditional metrics: model calls are failing';
+  const frame =
+    eTone === 'breach'
+      ? 'border-rose-200 from-rose-50 via-rose-50/60'
+      : eTone === 'warn'
+      ? 'border-amber-200 from-amber-50 via-amber-50/60'
+      : 'border-emerald-200/70 from-emerald-50 via-emerald-50/70';
 
   return (
     <section
       aria-label="Traditional dashboard strip"
-      className="relative overflow-hidden rounded-2xl border border-emerald-200/70 bg-gradient-to-br from-emerald-50 via-emerald-50/70 to-white p-5 shadow-sm"
+      className={`relative overflow-hidden rounded-2xl border bg-gradient-to-br to-white p-5 shadow-sm ${frame}`}
     >
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-2">
-          <span className="relative inline-flex h-2.5 w-2.5">
-            <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60 animate-pulse-ring" />
-            <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500" />
-          </span>
-          <span className="text-xs font-semibold uppercase tracking-wider text-emerald-700">
-            Traditional metrics — all healthy
+          <span
+            className={[
+              'relative inline-flex h-2.5 w-2.5 rounded-full',
+              eTone === 'breach' ? 'bg-rose-500' : eTone === 'warn' ? 'bg-amber-500' : 'bg-emerald-500',
+            ].join(' ')}
+          />
+          <span className="text-xs font-semibold uppercase tracking-wider text-gray-700">
+            {headline}
           </span>
         </div>
-        <span className="hidden text-[11px] text-emerald-700/70 sm:inline">
-          the baseline lie you're about to see broken
+        <span className="hidden text-[11px] text-gray-500 sm:inline">
+          computed from your spans{win ? ` · ${win}` : ''} · these can stay fine while the agent drifts
         </span>
       </div>
 
       <div className="mt-4 grid grid-cols-2 gap-4 md:grid-cols-4">
         <TopStat
-          label="Uptime"
-          value="100.0%"
-          sub="last 15 min"
-          sparkline={flatline}
-          loading={firstLoad}
-        />
-        <TopStat
-          label="p95 Latency"
-          value={
-            stats
-              ? `${fmt(stats.traffic.p95_latency_ms)} ms`
-              : '—'
-          }
-          sub="clipped to green"
-          sparkline={flatline}
+          label="Requests"
+          value={t ? fmt(t.request_count) : '—'}
+          sub={t ? `${fmt(t.requests_per_hour, 1)} per hour` : undefined}
+          sparkline={t && t.request_count > 0 ? t.series : undefined}
+          tone="neutral"
           loading={firstLoad}
         />
         <TopStat
           label="Error rate"
-          value="0.0%"
-          sub="HTTP 200s"
-          sparkline={flatline}
+          value={t && t.error_rate_pct != null ? `${fmt(t.error_rate_pct, 1)}%` : '—'}
+          sub={t ? `${fmt(t.error_count)} of ${fmt(t.call_count)} model calls failed` : undefined}
+          tone={eTone}
           loading={firstLoad}
         />
         <TopStat
-          label="Requests"
-          value={stats ? fmt(stats.traffic.request_count) : '—'}
-          sub="traces, last 15 m"
-          sparkline={flatline}
+          label="p95 latency"
+          value={t && t.call_count > t.error_count ? `${fmt(t.p95_latency_ms)} ms` : '—'}
+          sub="successful model calls"
+          tone="neutral"
+          loading={firstLoad}
+        />
+        <TopStat
+          label="Model calls"
+          value={t ? fmt(t.call_count) : '—'}
+          sub={t && t.request_count > 0 ? `${fmt(t.call_count / t.request_count, 1)} per request` : undefined}
+          tone="neutral"
           loading={firstLoad}
         />
       </div>
@@ -480,24 +511,34 @@ function HeroStrip({
   );
 }
 
+const TONE_BADGE: Record<StatTone, { text: string; cls: string } | null> = {
+  ok: { text: 'OK', cls: 'bg-emerald-100 text-emerald-700 ring-emerald-200' },
+  warn: { text: 'Watch', cls: 'bg-amber-100 text-amber-800 ring-amber-200' },
+  breach: { text: 'High', cls: 'bg-rose-100 text-rose-700 ring-rose-200' },
+  neutral: null,
+};
+
 function TopStat({
   label,
   value,
   sub,
   sparkline,
+  tone = 'neutral',
   loading,
 }: {
   label: string;
   value: string;
   sub?: string;
   sparkline?: TilePoint[];
+  tone?: StatTone;
   loading?: boolean;
 }) {
+  const badge = TONE_BADGE[tone];
   return (
-    <div className="rounded-xl border border-emerald-100 bg-white/70 p-4 backdrop-blur-sm transition-all duration-150 hover:bg-white">
+    <div className="rounded-xl border border-gray-100 bg-white/70 p-4 backdrop-blur-sm transition-all duration-150 hover:bg-white">
       <div className="flex items-start justify-between">
         <div className="min-w-0">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-emerald-700/80">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-gray-500">
             {label}
           </div>
           <div className="mt-1 text-2xl font-semibold tabular-nums text-gray-900">
@@ -511,21 +552,17 @@ function TopStat({
             <div className="mt-0.5 text-[11px] text-gray-500">{sub}</div>
           )}
         </div>
-        <span
-          className="inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-700 ring-1 ring-emerald-200"
-          aria-label="healthy"
-        >
-          OK
-        </span>
+        {badge && (
+          <span
+            className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ring-1 ${badge.cls}`}
+          >
+            {badge.text}
+          </span>
+        )}
       </div>
       {sparkline && (
         <div className="mt-2 h-8">
-          <Sparkline
-            points={sparkline}
-            color="#10b981"
-            fill="#10b981"
-            height={32}
-          />
+          <Sparkline points={sparkline} color="#6b7280" fill="#9ca3af" height={32} />
         </div>
       )}
     </div>
@@ -576,6 +613,102 @@ const ORIGIN_CHIP: Record<ChangeMarker['origin'], string> = {
   provider: 'bg-amber-50 text-amber-700 ring-amber-200',
 };
 
+function useReseedHistory(): [ReseedEntry[], () => Promise<void>] {
+  const [history, setHistory] = useState<ReseedEntry[]>([]);
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch('/api/baselines/reseed', { cache: 'no-store' });
+      if (res.ok) setHistory((await res.json()) as ReseedEntry[]);
+    } catch {
+      // history is a nice-to-have; the strip still works without it
+    }
+  }, []);
+  useEffect(() => {
+    load();
+  }, [load]);
+  return [history, load];
+}
+
+function fmtWhen(iso: string): string {
+  return new Date(iso).toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+/**
+ * "Reseed after this change" — only on your own changes. After a change you
+ * meant to make, the old bands describe the old agent and every tile stays
+ * red; this resets the bands from the calls after the change and records
+ * when and why. Provider changes get no button: those are what pulse is
+ * there to catch.
+ */
+function ReseedStep({
+  marker,
+  done,
+  onDone,
+}: {
+  marker: ChangeMarker;
+  done: ReseedEntry | undefined;
+  onDone: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  if (done) {
+    return (
+      <span className="text-[11px] text-emerald-700" title={done.reason}>
+        bands reseeded {fmtWhen(done.at)}
+      </span>
+    );
+  }
+  const run = async () => {
+    const reason = window.prompt(
+      `Reset the normal ranges from the calls after this change?\n\n` +
+        `${marker.label}: ${marker.from} → ${marker.to}\n\n` +
+        `Only do this if you meant to make the change. The old bands are replaced, ` +
+        `and pulse keeps a record of when and why. Why are you reseeding?`,
+      `${marker.label} changed on purpose: ${marker.from} → ${marker.to}`,
+    );
+    if (reason == null || !reason.trim()) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await fetch('/api/baselines/reseed', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          since: marker.t,
+          reason: reason.trim(),
+          marker: { field: marker.field, from: marker.from, to: marker.to },
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) setMsg(body?.error ?? `reseed failed (${res.status})`);
+      else await onDone();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : 'reseed failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <span className="inline-flex items-center gap-2">
+      <button
+        type="button"
+        onClick={run}
+        disabled={busy}
+        className="rounded-md px-2 py-0.5 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200 hover:bg-violet-50 disabled:opacity-50"
+        title="Reset the normal ranges from the calls after this change, and record why"
+      >
+        {busy ? 'reseeding…' : 'Reseed after this change'}
+      </button>
+      {msg && <span className="text-[11px] text-amber-700">{msg}</span>}
+    </span>
+  );
+}
+
 function ChangeStrip({
   changes,
   empty,
@@ -583,8 +716,11 @@ function ChangeStrip({
   changes: ChangeMarker[];
   empty: boolean;
 }) {
+  const [history, reloadHistory] = useReseedHistory();
   if (empty) return null;
   const recent = [...changes].reverse().slice(0, 5);
+  const latestYours = recent.find((c) => c.origin === 'yours');
+  const last = history[0];
   return (
     <div className="mt-4 rounded-lg border border-gray-200 bg-white px-4 py-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -635,9 +771,25 @@ function ChangeStrip({
               >
                 first trace
               </Link>
+              {c.origin === 'yours' && (c === latestYours || history.some((h) => h.since === c.t)) && (
+                <ReseedStep
+                  marker={c}
+                  done={history.find((h) => h.since === c.t)}
+                  onDone={reloadHistory}
+                />
+              )}
             </li>
           ))}
         </ul>
+      )}
+      {last && (
+        <p className="mt-2 border-t border-gray-100 pt-2 text-[11px] text-gray-500">
+          Bands last reseeded {fmtWhen(last.at)} from calls after {fmtWhen(last.since)}:{' '}
+          <span className="text-gray-700">{last.reason}</span>
+          {last.kept.length > 0 && (
+            <span className="text-gray-400"> · kept old band for {last.kept.join(', ')} (too few samples)</span>
+          )}
+        </p>
       )}
     </div>
   );
@@ -698,7 +850,7 @@ function DriftTile({
             <FooterStat label="mean" value={fmt(stat.band.mean, 1)} />
             <FooterStat label="σ" value={fmt(stat.band.stddev, 2)} />
             <FooterStat
-              label="breaches"
+              label="out of band in window"
               value={fmt(breaches)}
               tone={breaches > 0 ? 'warn' : undefined}
             />
@@ -723,6 +875,9 @@ function DriftTile({
       ) : (
         <>
           <CurrentValue value={cur} unit={unit} state={state} />
+          {stat?.state_reason && (
+            <p className="-mt-1 mb-1 text-[11px] text-gray-500">{stat.state_reason}</p>
+          )}
           <BandChart
             points={stat!.points}
             band={stat!.band}
@@ -808,7 +963,13 @@ function ToolCallsTile({
   empty: boolean;
 }) {
   const stat = stats?.tool_call_count;
-  const state = stateOf(stat);
+  const countState = stateOf(stat);
+  const mix = stats?.tool_mix;
+  // The tile shows both halves of factor #5: the count band and the tool mix
+  // (the behavioural-shift alert). It is as red as the worse of the two.
+  const RANK: Record<TileState, number> = { muted: 0, ok: 1, warn: 2, breach: 3 };
+  const state: TileState =
+    mix && RANK[mix.state as TileState] > RANK[countState] ? (mix.state as TileState) : countState;
   const breaches = breachCount(stat);
   const cur = current(stat);
   const comp = stats?.tool_composition ?? [];
@@ -830,7 +991,7 @@ function ToolCallsTile({
             <FooterStat label="mean" value={fmt(stat.band.mean, 1)} />
             <FooterStat label="σ" value={fmt(stat.band.stddev, 2)} />
             <FooterStat
-              label="breaches"
+              label="out of band in window"
               value={fmt(breaches)}
               tone={breaches > 0 ? 'warn' : undefined}
             />
@@ -869,8 +1030,25 @@ function ToolCallsTile({
             />
           </div>
           <div>
-            <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-gray-500">
-              Composition
+            <div className="mb-2 flex items-baseline justify-between gap-2">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-gray-500">
+                Composition
+              </span>
+              {mix && mix.jsd != null && (
+                <span
+                  className={[
+                    'text-[11px] tabular-nums',
+                    mix.state === 'breach' ? 'text-rose-700' : mix.state === 'warn' ? 'text-amber-700' : 'text-gray-500',
+                  ].join(' ')}
+                  title="Jensen–Shannon divergence of the last 20 tool calls from the tool mix in the baseline. 0.10 fires the Behavioural Shift alert."
+                >
+                  {mix.against === 'baseline' ? 'vs baseline' : 'vs first half (no baseline mix yet)'} · JSD{' '}
+                  {fmt(mix.jsd, 2)}
+                  {mix.worst && mix.state !== 'ok'
+                    ? ` · ${mix.worst} ${Math.round((mix.was ?? 0) * 100)}% → ${Math.round((mix.now ?? 0) * 100)}%`
+                    : ''}
+                </span>
+              )}
             </div>
             {comp.length === 0 ? (
               <EmptyState
@@ -1092,6 +1270,8 @@ function JudgeScoreTile({
     ? 'muted'
     : !hasBand || !j
     ? 'muted'
+    : j.state
+    ? j.state
     : pct >= j.band.mean - 2 * j.band.stddev
     ? 'ok'
     : pct >= j.band.mean - 3 * j.band.stddev

@@ -634,6 +634,23 @@ export async function upsertAdvisorNote(a: AdvisorNote): Promise<void> {
   await prep.run();
 }
 
+/**
+ * Close open notes left by the old advisor titles, which carried live counts
+ * ("KB gap near … — 4 queries landed low") and so piled up as a new note each
+ * time a number moved. The current titles are stable; this tidies the rest.
+ */
+export async function closeLegacyAdvisorNotes(): Promise<void> {
+  const { conn } = await getDb();
+  await conn.run(
+    `UPDATE advisor_notes SET status='dismissed'
+     WHERE status='open' AND (
+       (kind='kb_gap' AND title LIKE '% queries landed low') OR
+       (kind='coverage_gap' AND title LIKE '% of traces are not "healthy"') OR
+       (kind='eval_candidate' AND title LIKE '% novel-intent queries → promote to evals')
+     )`,
+  );
+}
+
 export async function listAdvisorNotes(): Promise<AdvisorNote[]> {
   const rows = await runQuery(
     `SELECT id, kind, title, body, metric_name, severity, status, created_at

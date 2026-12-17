@@ -1,4 +1,4 @@
-// GET  /api/advisor — fresh AI-Advisor notes derived from last 15m of spans,
+// GET  /api/advisor — fresh AI-Advisor notes derived from the shared window,
 //                     merged with any persisted/open notes from DuckDB.
 // POST /api/advisor  — { id, action: 'dismiss' | 'actioned' } state change.
 import { NextRequest, NextResponse } from 'next/server';
@@ -7,7 +7,9 @@ import {
   listAdvisorNotes,
   upsertAdvisorNote,
   dismissAdvisorNote,
+  closeLegacyAdvisorNotes,
 } from '@/lib/db';
+import { WINDOW_MINUTES } from '@/lib/rules';
 import { loadBaselines } from '@/lib/baselines';
 import { generateAdvisorNotes } from '@/lib/advisor';
 import { z } from 'zod';
@@ -15,8 +17,17 @@ import { z } from 'zod';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
+declare global {
+  // eslint-disable-next-line no-var
+  var __legacyAdvisorClosed: boolean | undefined;
+}
+
 export async function GET() {
-  const spans = await recentSpans(60);
+  if (!globalThis.__legacyAdvisorClosed) {
+    globalThis.__legacyAdvisorClosed = true;
+    await closeLegacyAdvisorNotes().catch(() => {});
+  }
+  const spans = await recentSpans(WINDOW_MINUTES);
   const baselines = loadBaselines();
   const fresh = generateAdvisorNotes(spans, baselines);
   // Persist (dedupes on kind+title+status).
