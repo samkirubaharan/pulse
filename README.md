@@ -185,7 +185,7 @@ pulse/
 | UI | shadcn/ui + Tremor + Tailwind | Dashboard components out of the box |
 | Charts | Recharts | σ-band shading |
 | Store | DuckDB (single file) | Column-store speed on spans |
-| Ingestion | `POST /api/spans` | No OTel collector / broker |
+| Ingestion | `POST /api/spans`, `POST /api/otlp/v1/traces` | No collector / broker needed |
 | Alerting | `node-cron` → in-app bell | Simple, free |
 | Stats | hand-rolled σ-band + JSD | Working math, not clever math |
 
@@ -218,7 +218,8 @@ Open each tab and try the Flow filter at the top — every surface slices.
 Pulse runs as a **self-hosted** app by default: one team, no sign-in, as in the
 quickstart above. Set `PULSE_MODE=hosted` and it becomes a **hosted** app that
 anyone can try: they sign in with Google, add their site, and send its spans
-with that site's ingest key. Each site's data is kept apart. See
+with that site's ingest key, from pulse's SDK or any OpenTelemetry exporter
+([OTEL.md](./OTEL.md)). Each site's data is kept apart. See
 **[HOSTED.md](./HOSTED.md)** for how it works and what it needs to run.
 
 ---
@@ -227,6 +228,7 @@ with that site's ingest key. Each site's data is kept apart. See
 
 ### Ingestion
 - `POST /api/spans` — zod-validated span batch insert (up to 1,000 spans). Hosted: `Authorization: Bearer <site ingest key>`
+- `POST /api/otlp/v1/traces` — OpenTelemetry traces (OTLP/HTTP, protobuf or JSON); keeps the LLM spans. Same key. See **[OTEL.md](./OTEL.md)**
 
 ### Accounts (hosted mode)
 - `GET /api/auth/google/start`, `GET /api/auth/google/callback`, `POST /api/auth/logout`
@@ -267,7 +269,7 @@ Pulse is deliberately not:
 
 - a chat UI for the agent — the agent is observed, not exposed
 - a LangChain / LangGraph wrapper — hand-rolled SDK for trace fidelity
-- an OTel collector — direct POST ingestion
+- an OTel collector: it takes OTLP traces straight from your exporter and keeps only the LLM spans
 - RBAC or SSO beyond Google sign-in (yet — see [ENTERPRISE.md](./ENTERPRISE.md))
 - hallucination detection on its own — judge rationale carries it
 
