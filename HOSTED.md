@@ -30,7 +30,9 @@ advisor note is placed in the `default` site.
 
    `@pulse/telemetry` adds `Authorization: Bearer $PULSE_API_KEY` to every
    batch. Any other sender can POST the same body to `/api/spans` with that
-   header.
+   header. An app that already emits OpenTelemetry can instead point its
+   exporter at `/api/otlp/v1/traces` with the same key; see
+   [OTEL.md](./OTEL.md).
 4. The key decides the site, so a sender can only write to its own site.
    Observe, Alerts, Debug and Verify show the site picked on the Account page.
    The detector cron runs per site, against that site's baselines (which start

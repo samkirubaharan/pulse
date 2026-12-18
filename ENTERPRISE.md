@@ -19,7 +19,7 @@ This doc is the candid gap list between today's Pulse and an enterprise-grade AI
 |---|---|---|---|---|
 | Hand-rolled TypeScript SDK | ✅ | ✅ | ✅ | ~50 lines, wraps Anthropic SDK |
 | Python SDK | ⬜ | ✅ | ✅ | Required for broadest coverage |
-| OpenTelemetry collector compatibility | ⬜ | ✅ | ✅ | OTel LLM semantic conventions |
+| OpenTelemetry collector compatibility | 🟡 | ✅ | ✅ | OTLP/HTTP traces with GenAI, OpenLLMetry and OpenInference spans; logs, metrics and gRPC to do |
 | Direct HTTP ingest (`POST /spans`) | ✅ | ✅ | ✅ | zod-validated |
 | Batched + streaming ingestion | 🟡 | ✅ | ✅ | We batch; need backpressure + retry |
 | Auto-instrumentation (LangChain, LlamaIndex, OpenAI SDK) | ⬜ | ✅ | ✅ | Opt-in middleware |
@@ -32,7 +32,7 @@ This doc is the candid gap list between today's Pulse and an enterprise-grade AI
 | Capability | Pulse | LangSmith | Arize | Notes |
 |---|---|---|---|---|
 | Hierarchical spans (trace → span → child) | 🟡 | ✅ | ✅ | We model parent_span_id; agent doesn't nest yet |
-| OTel-compatible schema | ⬜ | ✅ | ✅ | Map attrs → gen-ai.* namespace |
+| OTel-compatible schema | 🟡 | ✅ | ✅ | Incoming gen_ai.* attrs are mapped onto pulse's fields; pulse's own SDK doesn't emit gen_ai.* yet |
 | Attachments (tool-call payloads, retrieval docs) | 🟡 | ✅ | ✅ | Store inline today; large payloads need blob store |
 | Dataset versioning | ⬜ | ✅ | ✅ | For eval reproducibility |
 | Columnar store | ✅ | ✅ | ✅ | DuckDB; scales to single-node 100M spans |

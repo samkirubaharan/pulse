@@ -48,6 +48,7 @@ async function call(url: string, method: string, body?: unknown) {
 function NewKeyNotice({ siteName, keyValue, onClose }: { siteName: string; keyValue: string; onClose: () => void }) {
   const origin = typeof window === 'undefined' ? '' : window.location.origin;
   const env = `DASHBOARD_URL=${origin}\nPULSE_API_KEY=${keyValue}`;
+  const otel = `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=${origin}/api/otlp/v1/traces\nOTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf\nOTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20${keyValue}`;
   const curl = `curl -X POST ${origin}/api/spans \\\n  -H "Authorization: Bearer ${keyValue}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"spans": []}'`;
   return (
     <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm">
@@ -67,6 +68,10 @@ function NewKeyNotice({ siteName, keyValue, onClose }: { siteName: string; keyVa
         Environment for the Pulse SDK (@pulse/telemetry)
       </p>
       <pre className="mt-1 overflow-x-auto rounded-md bg-white p-3 font-mono text-xs text-gray-800 ring-1 ring-emerald-200">{env}</pre>
+      <p className="mt-3 text-xs font-semibold uppercase tracking-wider text-emerald-900">
+        Or point your OpenTelemetry exporter at Pulse
+      </p>
+      <pre className="mt-1 overflow-x-auto rounded-md bg-white p-3 font-mono text-xs text-gray-800 ring-1 ring-emerald-200">{otel}</pre>
       <p className="mt-3 text-xs font-semibold uppercase tracking-wider text-emerald-900">Or send spans over HTTP</p>
       <pre className="mt-1 overflow-x-auto rounded-md bg-white p-3 font-mono text-xs text-gray-800 ring-1 ring-emerald-200">{curl}</pre>
       <button
